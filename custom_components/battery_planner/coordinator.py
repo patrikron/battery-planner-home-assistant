@@ -555,7 +555,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
         self.state["plan"] = [
             {
-                "start": t.isoformat(), "price": round(p, 3), "load": round(l, 2), "base": round(bs, 2),
+                "start": t.isoformat(), "price": round(p, 3), "sell": round(se, 3), "load": round(l, 2), "base": round(bs, 2),
                 "heat": round(hf, 2), "vvb": round(vv, 2), "car": round(cc, 2), "surplus": round(s, 2),
                 "action": hp.action, "grid_charge": round(hp.grid_charge, 2), "solar_charge": round(hp.solar_charge, 2),
                 "to_load": round(hp.to_load, 2), "to_grid": round(hp.to_grid, 2),
@@ -563,8 +563,8 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "cons": round(cf, 2), "pv": None if pv is None else round(pv, 2),
                 "pv_raw": None if pr is None else round(pr, 2),
             }
-            for t, p, l, bs, hf, vv, cc, s, hp, cf, pv, pr in zip(
-                horizon, price, load, base, heat_fc, vvb_fc, car_fc, surplus, result.hours, cons_fc, pv_fc, pv_raw)
+            for t, p, se, l, bs, hf, vv, cc, s, hp, cf, pv, pr in zip(
+                horizon, price, sell, load, base, heat_fc, vvb_fc, car_fc, surplus, result.hours, cons_fc, pv_fc, pv_raw)
         ]
         if self.sell_now_active and self.state["plan"]:
             self.state["plan"][0]["sell_now"] = True
@@ -666,7 +666,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             solar_in = min(surplus, drawn)
             to_load = min(load, delivered)
             self.state["hours"] = (self.state["hours"] + [{
-                "start": t.isoformat(), "price": round(prices[t], 3),
+                "start": t.isoformat(), "price": round(prices[t], 3), "sell": round(sells.get(t, 0.0), 3),
                 "grid_charge": round(drawn - solar_in, 2), "solar_charge": round(solar_in, 2),
                 "to_load": round(to_load, 2), "to_grid": round(delivered - to_load, 2),
                 "soc_end": round(soc, 2), "saving": round(cost_without - cost_with, 2),
