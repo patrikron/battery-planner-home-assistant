@@ -190,6 +190,25 @@ def optimize(price, sell, load, surplus, grid_room, soc0: float, bp: BatteryPara
     return result
 
 
+def sell_hour(soc: float, price: float, sell: float, load: float, surplus: float, bp: BatteryParams,
+              share: float = 1.0) -> HourPlan:
+    """An hour where the battery is told to sell ("Sälj nu"): cover the house and export the rest.
+
+    ``share`` is the part of the hour that is left when selling starts. The battery goes no
+    lower than the reserve, and the export stays within the main fuse.
+    """
+    avail = max(0.0, (soc - bp.lo) * bp.eff_discharge)
+    out = min(avail, bp.max_discharge_kw * max(0.0, min(1.0, share)))
+    to_load = min(load, out)
+    to_grid = out - to_load
+    if bp.export_limit_kwh is not None:
+        to_grid = max(0.0, min(to_grid, bp.export_limit_kwh - surplus))
+    delivered = to_load + to_grid
+    base = load * price - surplus * sell
+    cost = base - to_load * price - to_grid * sell + delivered * bp.wear_cost
+    return HourPlan(0, soc, soc - delivered / bp.eff_discharge, 0.0, 0.0, to_load, to_grid, cost, base)
+
+
 def apply_hour(planned: HourPlan, soc: float, price: float, sell: float, load: float, surplus: float,
                grid_room: float, bp: BatteryParams):
     """Simulate one real hour: follow the planned action as far as reality allows.

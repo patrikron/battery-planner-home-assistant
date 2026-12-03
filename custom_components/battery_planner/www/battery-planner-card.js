@@ -5,12 +5,15 @@
  *   charging_rows: 6
  *   Flikar "Närmaste dygnet", "Imorgon" och "Historik" (vad batteriet gjorde, dag för dag, ca 8 dygn bakåt).
  *   collapsed: true       (allt under raden "Laddar …, används …" fälls ihop bakom "Visa mer")
+ *   show_controls: true   (snabbinställningar: "Tillåt export" och "Sälj nu")
+ *   export_entity: switch.batteriplanerare_tillat_export
+ *   sell_now_entity: switch.batteriplanerare_salj_nu
  * type: custom:battery-planner-insights-card   scenarier, besparing per dag, prognos mot utfall
  * type: custom:battery-planner-fuse-card       säkringsskydd per fas
  * type: custom:battery-planner-health-card     solprognosens källa och batteriets slitage
  * entity: sensor.batteriplanerare_plan   (valfri, standard)
  */
-const CARD_VERSION = "0.7.5";
+const CARD_VERSION = "0.8.0";
 
 const C = {
   bg: "var(--ha-card-background, var(--card-background-color, #14161b))",
@@ -160,6 +163,9 @@ class BatteryPlannerCard extends HTMLElement {
       show_charging: true,
       charging_rows: 6,
       collapsed: true,
+      show_controls: true,
+      export_entity: "switch.batteriplanerare_tillat_export",
+      sell_now_entity: "switch.batteriplanerare_salj_nu",
       ...config,
     };
     if (!this.shadowRoot) {
@@ -169,6 +175,11 @@ class BatteryPlannerCard extends HTMLElement {
         if (nav) {
           this._histDay = nav.dataset.day;
           this._render();
+          return;
+        }
+        const tg = e.target.closest && e.target.closest("[data-toggle]");
+        if (tg) {
+          if (this._hass) this._hass.callService("switch", "toggle", { entity_id: tg.dataset.toggle });
           return;
         }
         const more = e.target.closest && e.target.closest("[data-more]");
@@ -193,7 +204,8 @@ class BatteryPlannerCard extends HTMLElement {
     // Only render when one of the card's own entities has changed.
     this._hass = hass;
     const c = this._config || {};
-    const sig = [c.entity, c.soc_entity, c.soc_kwh_entity, c.today_entity, c.month_entity, c.error_entity]
+    const sig = [c.entity, c.soc_entity, c.soc_kwh_entity, c.today_entity, c.month_entity, c.error_entity,
+      c.export_entity, c.sell_now_entity]
       .map((id) => (hass.states[id] ? hass.states[id].last_updated : "")).join("|");
     if (sig === this._sig) return;
     this._sig = sig;
@@ -247,6 +259,7 @@ class BatteryPlannerCard extends HTMLElement {
     const err = this._num(c.error_entity);
     const planned = st.attributes.planerad_besparing;
     const todayFc = st.attributes.beraknad_besparing_idag;
+    const tomFc = st.attributes.beraknad_besparing_imorgon;
     const shadow = st.attributes.lage === "skugga";
     const heat = st.attributes.uppvarmning || {};
     const car = st.attributes.elbil || {};
@@ -282,8 +295,11 @@ class BatteryPlannerCard extends HTMLElement {
           ${view === "next" ? `<span><i class="sw now"></i>Nu</span>` : ""}
         </div>`}
         ${view === "history" ? "" : view === "tomorrow"
-          ? this._daySchedule(tom)
+          ? (tom.length && tomFc !== undefined && tomFc !== null
+            ? `<div class="next" title="Det planen räknar med att spara imorgon, bokfört som en vanlig dag"><ha-icon icon="mdi:piggy-bank-outline"></ha-icon>Beräknad besparing imorgon: <b>${fmtKr(tomFc)}</b></div>`
+            : "") + this._daySchedule(tom)
           : `<div class="next"><ha-icon icon="mdi:clock-outline"></ha-icon>${nextEventText(plan)}</div>`}
+        ${c.show_controls ? this._controls() : ""}
         ${this._more(view, `
         ${c.show_charging && view !== "history" ? this._charging(st.attributes.plan || []) : ""}
         ${(car.perioder && car.perioder.length) || (vvb.perioder && vvb.perioder.length) || car.inkopplad === false ? `<div class="loads">
@@ -297,6 +313,24 @@ class BatteryPlannerCard extends HTMLElement {
         </div>
         `)}
       </ha-card>`;
+  }
+
+  /** Quick settings: allow export and "Sälj nu" (both only affect the planner in shadow mode). */
+  _controls() {
+    const c = this._config;
+    const exp = this._hass.states[c.export_entity];
+    const sell = this._hass.states[c.sell_now_entity];
+    if (!exp && !sell) return "";
+    const expOn = exp && exp.state === "on";
+    const sellOn = sell && sell.state === "on";
+    return `<div class="ctrls">
+      ${exp ? `<button class="ctrl ${expOn ? "on" : ""}" data-toggle="${c.export_entity}" aria-pressed="${expOn}"
+        title="Får planen sälja från batteriet när det lönar sig">
+        <ha-icon icon="mdi:transmission-tower-export"></ha-icon>Export ${expOn ? "på" : "av"}</button>` : ""}
+      ${sell ? `<button class="ctrl ${sellOn ? "on sell" : ""}" data-toggle="${c.sell_now_entity}" aria-pressed="${sellOn}"
+        title="${sellOn ? "Säljer resten av timmen. Tryck för att sluta." : "Sälj från batteriet resten av timmen, ner till reserven"}">
+        <ha-icon icon="mdi:cash-fast"></ha-icon>${sellOn ? "Säljer nu · stoppa" : "Sälj nu"}</button>` : ""}
+    </div>`;
   }
 
   /** Everything below the summary line, folded away behind "Visa mer" unless collapsed: false. */
@@ -486,6 +520,14 @@ class BatteryPlannerCard extends HTMLElement {
       .dot.ch { background:${C.cyan}; } .dot.sun { background:#ffd54a; } .dot.dis { background:${C.amber}; } .dot.sell { background:${C.sell}; }
       .next { display:flex; align-items:center; gap:8px; padding:10px 12px; border-radius:10px; background:rgba(127,127,127,0.1); font-size:0.95em; }
       .next ha-icon { --mdc-icon-size:18px; color:${C.cyan}; }
+      .ctrls { display:flex; flex-wrap:wrap; gap:8px; margin-top:8px; }
+      .ctrl { display:inline-flex; align-items:center; gap:6px; padding:6px 12px; font:inherit; font-size:0.85em; color:${C.text};
+        background:rgba(127,127,127,0.1); border:1px solid transparent; border-radius:999px; cursor:pointer; }
+      .ctrl ha-icon { --mdc-icon-size:18px; color:${C.muted}; }
+      .ctrl.on { border-color:${C.cyan}; }
+      .ctrl.on ha-icon { color:${C.cyan}; }
+      .ctrl.sell { border-color:${C.sell}; }
+      .ctrl.sell ha-icon { color:${C.sell}; }
       .more { display:flex; align-items:center; justify-content:center; gap:4px; width:100%; margin-top:8px; padding:6px; font:inherit; font-size:0.85em; color:${C.muted}; background:transparent; border:0; border-radius:8px; cursor:pointer; }
       .more:hover { background:rgba(127,127,127,0.1); color:${C.text}; }
       .more ha-icon { --mdc-icon-size:18px; }
