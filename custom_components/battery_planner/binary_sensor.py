@@ -8,7 +8,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import DOMAIN
-from .sensor import _Base
+from .sensor import _Entity
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback) -> None:
@@ -16,7 +16,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     async_add_entities([CarChargeNow(c), BatteryGridCharge(c), SpareHeatAllowed(c), FuseLimiting(c)])
 
 
-class CarChargeNow(_Base, BinarySensorEntity):
+class CarChargeNow(_Entity, BinarySensorEntity):
     _attr_icon = "mdi:ev-station"
 
     def __init__(self, c):
@@ -27,7 +27,7 @@ class CarChargeNow(_Base, BinarySensorEntity):
         return bool((self.data.get("car") or {}).get("ladda_nu"))
 
 
-class BatteryGridCharge(_Base, BinarySensorEntity):
+class BatteryGridCharge(_Entity, BinarySensorEntity):
     _attr_icon = "mdi:transmission-tower-import"
 
     def __init__(self, c):
@@ -39,7 +39,7 @@ class BatteryGridCharge(_Base, BinarySensorEntity):
         return bool(plan and plan[0].get("grid_charge", 0) > 0.05)
 
 
-class SpareHeatAllowed(_Base, BinarySensorEntity):
+class SpareHeatAllowed(_Entity, BinarySensorEntity):
     """On when the battery has enough spare energy to run the configured extra load for an hour."""
 
     _attr_icon = "mdi:radiator"
@@ -56,7 +56,7 @@ class SpareHeatAllowed(_Base, BinarySensorEntity):
         return self.data.get("spare") or {}
 
 
-class FuseLimiting(_Base, BinarySensorEntity):
+class FuseLimiting(_Entity, BinarySensorEntity):
     _attr_icon = "mdi:fuse-alert"
 
     def __init__(self, c):

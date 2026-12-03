@@ -30,7 +30,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     ])
 
 
-class _Base(CoordinatorEntity[BatteryPlannerCoordinator], SensorEntity):
+class _Entity(CoordinatorEntity[BatteryPlannerCoordinator]):
+    """Shared by all platforms. Binary sensors and switches must not inherit SensorEntity,
+    whose ``state`` would hide theirs (they showed "unknown")."""
+
     _attr_has_entity_name = True
 
     def __init__(self, c: BatteryPlannerCoordinator, key: str, name: str) -> None:
@@ -46,6 +49,10 @@ class _Base(CoordinatorEntity[BatteryPlannerCoordinator], SensorEntity):
     @property
     def data(self) -> dict[str, Any]:
         return self.coordinator.data or {}
+
+
+class _Base(_Entity, SensorEntity):
+    pass
 
 
 class PlanSensor(_Base):
@@ -66,6 +73,8 @@ class PlanSensor(_Base):
             "plan": self.data.get("plan", []),
             "planerad_besparing": self.data.get("planned_saving"),
             "beraknad_besparing_idag": self.data.get("saving_today_fc"),
+            "beraknad_besparing_imorgon": self.data.get("saving_tomorrow_fc"),
+            "salj_nu": self.data.get("sell_now", False),
             "korrigering": self.data.get("correction"),
             "lage": "skugga",
             "uppvarmning": self.data.get("heating", {}),

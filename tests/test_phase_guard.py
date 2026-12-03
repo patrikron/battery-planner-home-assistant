@@ -93,8 +93,9 @@ async def test_guard_in_home_assistant(hass):
         await hass.async_block_till_done()
         assert hass.states.get("sensor.batteriplanerare_sakringsutrymme_for_laddning").state == "2.76"
         assert hass.states.get("sensor.batteriplanerare_laddgrans_sakringsskydd").state == "100"   # not yet
-        # Shadow mode: nothing is ever written, only computed
-        assert all(not e.entity_id.startswith(("number.", "select.", "switch.")) for e in hass.states.async_all())
+        # Shadow mode: nothing is written, and there are no controls besides the planner's own switches
+        assert all(not e.entity_id.startswith(("number.", "select.", "switch.")) or e.entity_id.startswith("switch.batteriplanerare_")
+                   for e in hass.states.async_all())
     assert hass.states.get("binary_sensor.batteriplanerare_sakringsskyddet_begransar_laddningen") is not None
 
 

@@ -5,12 +5,15 @@
  *   charging_rows: 6
  *   Flikar "Närmaste dygnet", "Imorgon" och "Historik" (vad batteriet gjorde, dag för dag, ca 8 dygn bakåt).
  *   collapsed: true       (allt under raden "Laddar …, används …" fälls ihop bakom "Visa mer")
+ *   show_controls: true   (snabbinställningar: "Tillåt export" och "Sälj nu")
+ *   export_entity: switch.batteriplanerare_tillat_export
+ *   sell_now_entity: switch.batteriplanerare_salj_nu
  * type: custom:battery-planner-insights-card   scenarier, besparing per dag, prognos mot utfall
  * type: custom:battery-planner-fuse-card       säkringsskydd per fas
  * type: custom:battery-planner-health-card     solprognosens källa och batteriets slitage
  * entity: sensor.batteriplanerare_plan   (valfri, standard)
  */
-const CARD_VERSION = "0.7.5";
+const CARD_VERSION = "0.8.0";
 
 const C = {
   bg: "var(--ha-card-background, var(--card-background-color, #14161b))",
@@ -23,6 +26,8 @@ const C = {
   pricePast: "rgba(160,160,170,0.15)",
   now: "#ff5f6d",
   sell: "#7bd88f",
+  sun: "#ffc61a",
+  sunHouse: "#fff1a8",
 };
 
 const ACTION_TXT = { charge: "Laddar", discharge: "Levererar", idle: "Väntar" };
@@ -160,15 +165,44 @@ class BatteryPlannerCard extends HTMLElement {
       show_charging: true,
       charging_rows: 6,
       collapsed: true,
+      show_controls: true,
+      export_entity: "switch.batteriplanerare_tillat_export",
+      sell_now_entity: "switch.batteriplanerare_salj_nu",
       ...config,
     };
     if (!this.shadowRoot) {
       this.attachShadow({ mode: "open" });
+      this.shadowRoot.addEventListener("pointermove", (e) => {
+        if (e.pointerType !== "mouse") return;
+        const hit = e.target.closest && e.target.closest("[data-hour]");
+        if (hit) {
+          if (Number(hit.dataset.hour) !== this._tipI) this._showTip(Number(hit.dataset.hour));
+        } else if (this._tipI !== null && this._tipI !== undefined) {
+          this._showTip(null);
+        }
+      });
+      this.addEventListener("pointerleave", (e) => {
+        if (e.pointerType === "mouse") this._showTip(null);
+      });
       this.shadowRoot.addEventListener("click", (e) => {
         const nav = e.target.closest && e.target.closest("[data-day]");
         if (nav) {
           this._histDay = nav.dataset.day;
+          this._tipI = null;
           this._render();
+          return;
+        }
+        const hit = e.target.closest && e.target.closest("[data-hour]");
+        if (hit) {
+          const i = Number(hit.dataset.hour);
+          // A second tap on the same hour closes the box (touch has no "leave")
+          this._showTip(this._tipI === i && e.pointerType !== "mouse" ? null : i);
+          return;
+        }
+        if (this._tipI !== null && this._tipI !== undefined && !(e.target.closest && e.target.closest(".tip"))) this._showTip(null);
+        const tg = e.target.closest && e.target.closest("[data-toggle]");
+        if (tg) {
+          if (this._hass) this._hass.callService("switch", "toggle", { entity_id: tg.dataset.toggle });
           return;
         }
         const more = e.target.closest && e.target.closest("[data-more]");
@@ -180,6 +214,7 @@ class BatteryPlannerCard extends HTMLElement {
         const b = e.target.closest && e.target.closest("[data-view]");
         if (!b) return;
         this._view = b.dataset.view;
+        this._tipI = null;
         this._render();
       });
     }
@@ -193,7 +228,8 @@ class BatteryPlannerCard extends HTMLElement {
     // Only render when one of the card's own entities has changed.
     this._hass = hass;
     const c = this._config || {};
-    const sig = [c.entity, c.soc_entity, c.soc_kwh_entity, c.today_entity, c.month_entity, c.error_entity]
+    const sig = [c.entity, c.soc_entity, c.soc_kwh_entity, c.today_entity, c.month_entity, c.error_entity,
+      c.export_entity, c.sell_now_entity]
       .map((id) => (hass.states[id] ? hass.states[id].last_updated : "")).join("|");
     if (sig === this._sig) return;
     this._sig = sig;
@@ -247,6 +283,7 @@ class BatteryPlannerCard extends HTMLElement {
     const err = this._num(c.error_entity);
     const planned = st.attributes.planerad_besparing;
     const todayFc = st.attributes.beraknad_besparing_idag;
+    const tomFc = st.attributes.beraknad_besparing_imorgon;
     const shadow = st.attributes.lage === "skugga";
     const heat = st.attributes.uppvarmning || {};
     const car = st.attributes.elbil || {};
@@ -276,14 +313,20 @@ class BatteryPlannerCard extends HTMLElement {
           : this._chart(shown, view === "next" ? now : null)}
         ${view === "history" ? "" : `<div class="legend">
           <span><i class="sw price"></i>Elpris</span>
-          <span><i class="sw ch"></i>Laddning</span>
-          <span><i class="sw dis"></i>Urladdning</span>
+          <span><i class="sw sunh"></i>Sol till huset</span>
+          <span><i class="sw sun"></i>Sol till batteriet</span>
+          <span><i class="sw ch"></i>Laddning från nätet</span>
+          <span><i class="sw dis"></i>Till huset</span>
+          <span><i class="sw sell"></i>Såld till nätet</span>
           <span><i class="sw soc"></i>Laddnivå</span>
           ${view === "next" ? `<span><i class="sw now"></i>Nu</span>` : ""}
         </div>`}
         ${view === "history" ? "" : view === "tomorrow"
-          ? this._daySchedule(tom)
+          ? (tom.length && tomFc !== undefined && tomFc !== null
+            ? `<div class="next" title="Det planen räknar med att spara imorgon, bokfört som en vanlig dag"><ha-icon icon="mdi:piggy-bank-outline"></ha-icon>Beräknad besparing imorgon: <b>${fmtKr(tomFc)}</b></div>`
+            : "") + this._daySchedule(tom)
           : `<div class="next"><ha-icon icon="mdi:clock-outline"></ha-icon>${nextEventText(plan)}</div>`}
+        ${c.show_controls ? this._controls() : ""}
         ${this._more(view, `
         ${c.show_charging && view !== "history" ? this._charging(st.attributes.plan || []) : ""}
         ${(car.perioder && car.perioder.length) || (vvb.perioder && vvb.perioder.length) || car.inkopplad === false ? `<div class="loads">
@@ -297,6 +340,26 @@ class BatteryPlannerCard extends HTMLElement {
         </div>
         `)}
       </ha-card>`;
+    // Keep an open details box across re-renders (every minute and on state changes)
+    if (this._tipI !== null && this._tipI !== undefined) this._showTip(this._tipI);
+  }
+
+  /** Quick settings: allow export and "Sälj nu" (both only affect the planner in shadow mode). */
+  _controls() {
+    const c = this._config;
+    const exp = this._hass.states[c.export_entity];
+    const sell = this._hass.states[c.sell_now_entity];
+    if (!exp && !sell) return "";
+    const expOn = exp && exp.state === "on";
+    const sellOn = sell && sell.state === "on";
+    return `<div class="ctrls">
+      ${exp ? `<button class="ctrl ${expOn ? "on" : ""}" data-toggle="${c.export_entity}" aria-pressed="${expOn}"
+        title="Får planen sälja från batteriet när det lönar sig">
+        <ha-icon icon="mdi:transmission-tower-export"></ha-icon>Export ${expOn ? "på" : "av"}</button>` : ""}
+      ${sell ? `<button class="ctrl ${sellOn ? "on sell" : ""}" data-toggle="${c.sell_now_entity}" aria-pressed="${sellOn}"
+        title="${sellOn ? "Säljer resten av timmen. Tryck för att sluta." : "Sälj från batteriet resten av timmen, ner till reserven"}">
+        <ha-icon icon="mdi:cash-fast"></ha-icon>${sellOn ? "Säljer nu · stoppa" : "Sälj nu"}</button>` : ""}
+    </div>`;
   }
 
   /** Everything below the summary line, folded away behind "Visa mer" unless collapsed: false. */
@@ -356,8 +419,11 @@ class BatteryPlannerCard extends HTMLElement {
       ${this._chart(rows, null)}
       <div class="legend">
         <span><i class="sw price"></i>Elpris</span>
-        <span><i class="sw ch"></i>Laddning</span>
-        <span><i class="sw dis"></i>Urladdning</span>
+        <span><i class="sw sunh"></i>Sol till huset</span>
+          <span><i class="sw sun"></i>Sol till batteriet</span>
+          <span><i class="sw ch"></i>Laddning från nätet</span>
+        <span><i class="sw dis"></i>Till huset</span>
+        <span><i class="sw sell"></i>Såld till nätet</span>
         <span><i class="sw soc"></i>Laddnivå</span>
       </div>
       ${this._daySchedule(rows, "Det här gjorde batteriet", "Batteriet stod still hela dagen")}`;
@@ -405,20 +471,34 @@ class BatteryPlannerCard extends HTMLElement {
     const W = 600, H = 226, L = 40, R = 40, T = 28, B = 26;
     const n = plan.length, bw = (W - L - R) / n;
     const maxP = Math.max(...plan.map((r) => r.price), 1);
-    const maxE = Math.max(...plan.map((r) => Math.max(r.grid_charge + r.solar_charge, r.to_load + r.to_grid)), 1);
+    const sunHouse = (r) => (r.pv !== undefined && r.pv !== null && r.cons !== undefined ? Math.min(r.pv, r.cons) : 0);
+    const maxE = Math.max(...plan.map((r) => Math.max(r.grid_charge + r.solar_charge, sunHouse(r) + (r.to_load || 0) + (r.to_grid || 0))), 1);
     const socMax = Math.max(...plan.map((r) => r.soc_end), 1);
     const midY = T + (H - T - B) * 0.62; // price above, energy bars around baseline
     const py = (v) => midY - (v / maxP) * (midY - T);
     const eh = (v) => (v / maxE) * (H - B - midY - 4);
     const sy = (v) => T + (1 - v / (socMax * 1.05)) * (H - T - B);
-    let bars = "", energy = "", labels = "", line = "";
+    let bars = "", energy = "", labels = "", line = "", hits = "";
+    this._rows = plan;
     plan.forEach((r, i) => {
       const x = L + i * bw;
       const t = new Date(r.start);
-      bars += `<rect x="${x + bw * 0.12}" y="${py(r.price)}" width="${bw * 0.76}" height="${midY - py(r.price)}" rx="2" fill="${C.price}"><title>${hh(t)}:00 · ${r.price.toLocaleString("sv-SE")} kr/kWh</title></rect>`;
-      const ch = r.grid_charge + r.solar_charge, dis = r.to_load + r.to_grid;
-      if (ch > 0.05) energy += `<rect x="${x + bw * 0.2}" y="${midY + 2}" width="${bw * 0.6}" height="${eh(ch)}" rx="2" fill="${C.cyan}"><title>${hh(t)}:00 · laddar ${ch.toFixed(1)} kWh</title></rect>`;
-      if (dis > 0.05) energy += `<rect x="${x + bw * 0.2}" y="${midY + 2}" width="${bw * 0.6}" height="${eh(dis)}" rx="2" fill="${C.amber}"><title>${hh(t)}:00 · levererar ${dis.toFixed(1)} kWh</title></rect>`;
+      bars += `<rect x="${x + bw * 0.12}" y="${py(r.price)}" width="${bw * 0.76}" height="${midY - py(r.price)}" rx="2" fill="${C.price}"/>`;
+      const house = r.to_load || 0, sold = r.to_grid || 0, sun = sunHouse(r);
+      // Energy bars hang below the baseline, stacked: the sun's share of the house (pale yellow),
+      // then what the battery takes in (solar yellow, grid cyan) or gives out (house amber, sold green)
+      let y = midY + 2;
+      const seg = (v, fill) => {
+        if (v <= 0.05) return;
+        energy += `<rect x="${x + bw * 0.2}" y="${y}" width="${bw * 0.6}" height="${eh(v)}" rx="2" fill="${fill}"/>`;
+        y += eh(v);
+      };
+      seg(sun, C.sunHouse);
+      seg(r.solar_charge, C.sun);
+      seg(r.grid_charge, C.cyan);
+      seg(house, C.amber);
+      seg(sold, C.sell);
+      hits += `<rect class="hit" data-hour="${i}" x="${x}" y="${T - 6}" width="${bw}" height="${H - B - T + 6}"/>`;
       if (i % 3 === 0) labels += `<text x="${x + bw / 2}" y="${H - 8}" text-anchor="middle" class="ax">${hh(t)}</text>`;
       if (i > 0 && t.getHours() === 0) {
         labels += `<line x1="${x}" x2="${x}" y1="${T - 6}" y2="${H - B}" stroke="${C.grid}" stroke-dasharray="2 3"/>
@@ -439,14 +519,70 @@ class BatteryPlannerCard extends HTMLElement {
       }
     }
     const sTicks = [0, socMax].map((v) => `<text x="${W - R + 6}" y="${sy(v) + 4}" class="ax">${Math.round(v)}</text>`).join("");
-    return `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Elpris och planerad laddning per timme">
+    this._geo = { W, L, bw, n };
+    return `<div class="chartwrap">
+      <svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Elpris och planerad laddning per timme. Peka på en timme för detaljer.">
       <line x1="${L}" x2="${W - R}" y1="${midY}" y2="${midY}" stroke="${C.grid}"/>
+      <rect class="hl" x="0" y="${T - 6}" width="${bw}" height="${H - B - T + 6}" rx="3" visibility="hidden"/>
       ${bars}${energy}
       <path d="${line}" fill="none" stroke="#ffffff" stroke-opacity="0.85" stroke-width="2"/>
       ${pTicks}${sTicks}${labels}${nowMark}
       <text x="2" y="12" class="ax">kr/kWh</text>
       <text x="${W - 2}" y="12" text-anchor="end" class="ax">kWh</text>
-    </svg>`;
+      ${hits}
+      </svg>
+      <div class="tip" hidden></div>
+    </div>`;
+  }
+
+  /** Details for one hour of the chart, shown on hover (mouse) or tap (touch). */
+  _tipHtml(r) {
+    const t = new Date(r.start);
+    const k = (v) => `${Number(v).toLocaleString("sv-SE", { maximumFractionDigits: 2 })} kWh`;
+    const kr = (v) => `${Number(v).toLocaleString("sv-SE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} kr/kWh`;
+    const row = (label, val, cls) => `<div class="tr"><span>${cls ? `<i class="sw ${cls}"></i>` : ""}${label}</span><b>${val}</b></div>`;
+    const out = [];
+    out.push(`<div class="th">${t.toLocaleDateString("sv-SE", { weekday: "short", day: "numeric", month: "short" })} ${hh(t)}–${hh(new Date(t.getTime() + 3600e3))}${r.sell_now ? " · Sälj nu" : ""}</div>`);
+    out.push(row("Köppris", kr(r.price), "price"));
+    if (r.sell !== undefined && r.sell !== null) out.push(row("Säljpris", kr(r.sell)));
+    if (r.cons !== undefined) out.push(row("Förbrukning", k(r.cons)));
+    if (r.pv !== undefined && r.pv !== null) {
+      out.push(row("Sol", k(r.pv)));
+      if (r.cons !== undefined && Math.min(r.pv, r.cons) > 0.05) out.push(row("Sol till huset", k(Math.min(r.pv, r.cons)), "sunh"));
+    }
+    if (r.grid_charge > 0.05) out.push(row("Laddar från nätet", k(r.grid_charge), "ch"));
+    if (r.solar_charge > 0.05) out.push(row("Laddar från sol", k(r.solar_charge), "sun"));
+    if ((r.to_load || 0) > 0.05) out.push(row("Till huset", k(r.to_load), "dis"));
+    if ((r.to_grid || 0) > 0.05) out.push(row("Såld till nätet", k(r.to_grid) + (r.sell ? ` · ${fmtKr(r.to_grid * r.sell)}` : ""), "sell"));
+    if (r.grid_charge + r.solar_charge <= 0.05 && (r.to_load || 0) + (r.to_grid || 0) <= 0.05) out.push(row("Batteriet", "står still"));
+    out.push(row("I batteriet efteråt", k(r.soc_end), "soc"));
+    if (r.saving !== undefined) out.push(row("Sparat", `${Number(r.saving).toLocaleString("sv-SE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} kr`));
+    return out.join("");
+  }
+
+  _showTip(i) {
+    const wrap = this.shadowRoot.querySelector(".chartwrap");
+    const rows = this._rows || [];
+    if (!wrap || i === null || i === undefined || !rows[i]) {
+      this._tipI = null;
+      if (wrap) {
+        wrap.querySelector(".tip").hidden = true;
+        wrap.querySelector(".hl").setAttribute("visibility", "hidden");
+      }
+      return;
+    }
+    this._tipI = i;
+    const { W, L, bw } = this._geo;
+    const hl = wrap.querySelector(".hl");
+    hl.setAttribute("x", L + i * bw);
+    hl.setAttribute("visibility", "visible");
+    const tip = wrap.querySelector(".tip");
+    tip.innerHTML = this._tipHtml(rows[i]);
+    tip.hidden = false;
+    // Place the box beside the hour, on the side with more room
+    const frac = (L + (i + 0.5) * bw) / W;
+    tip.style.left = frac < 0.5 ? `calc(${frac * 100}% + 12px)` : "";
+    tip.style.right = frac < 0.5 ? "" : `calc(${(1 - frac) * 100}% + 12px)`;
   }
 
   _css() {
@@ -466,10 +602,19 @@ class BatteryPlannerCard extends HTMLElement {
       .kv .v.accent { color:${C.amber}; }
       .kv .fc { font-size:0.75em; color:${C.muted}; font-variant-numeric:tabular-nums; }
       .chart { width:100%; height:auto; display:block; margin-top:4px; }
+      .chartwrap { position:relative; }
+      .chart .hit { fill:transparent; cursor:pointer; }
+      .chart .hl { fill:rgba(127,127,127,0.14); }
+      .tip { position:absolute; top:4px; z-index:2; min-width:180px; max-width:70%; padding:8px 10px; border-radius:10px;
+        background:var(--ha-card-background, var(--card-background-color, #1c1f26)); color:${C.text};
+        border:1px solid rgba(127,127,127,0.3); box-shadow:0 4px 14px rgba(0,0,0,0.35); font-size:0.8em; pointer-events:auto; }
+      .tip .th { font-weight:600; margin-bottom:4px; }
+      .tip .tr { display:flex; justify-content:space-between; gap:12px; line-height:1.55; font-variant-numeric:tabular-nums; }
+      .tip .tr span { color:${C.muted}; }
       .chart .ax { font-size:11px; fill:${C.muted}; }
       .legend { display:flex; flex-wrap:wrap; gap:14px; font-size:0.75em; color:${C.muted}; margin:4px 0 10px; }
       .sw { display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:5px; vertical-align:-1px; }
-      .sw.price { background:${C.price}; } .sw.ch { background:${C.cyan}; } .sw.dis { background:${C.amber}; }
+      .sw.price { background:${C.price}; } .sw.ch { background:${C.cyan}; } .sw.dis { background:${C.amber}; } .sw.sell { background:${C.sell}; } .sw.sun { background:${C.sun}; } .sw.sunh { background:${C.sunHouse}; }
       .sw.soc { background:#fff; height:2px; vertical-align:3px; }
       .sw.now { background:${C.now}; width:2px; }
       .chart .nowtxt { font-size:10px; font-weight:600; fill:#fff; }
@@ -486,6 +631,14 @@ class BatteryPlannerCard extends HTMLElement {
       .dot.ch { background:${C.cyan}; } .dot.sun { background:#ffd54a; } .dot.dis { background:${C.amber}; } .dot.sell { background:${C.sell}; }
       .next { display:flex; align-items:center; gap:8px; padding:10px 12px; border-radius:10px; background:rgba(127,127,127,0.1); font-size:0.95em; }
       .next ha-icon { --mdc-icon-size:18px; color:${C.cyan}; }
+      .ctrls { display:flex; flex-wrap:wrap; gap:8px; margin-top:8px; }
+      .ctrl { display:inline-flex; align-items:center; gap:6px; padding:6px 12px; font:inherit; font-size:0.85em; color:${C.text};
+        background:rgba(127,127,127,0.1); border:1px solid transparent; border-radius:999px; cursor:pointer; }
+      .ctrl ha-icon { --mdc-icon-size:18px; color:${C.muted}; }
+      .ctrl.on { border-color:${C.cyan}; }
+      .ctrl.on ha-icon { color:${C.cyan}; }
+      .ctrl.sell { border-color:${C.sell}; }
+      .ctrl.sell ha-icon { color:${C.sell}; }
       .more { display:flex; align-items:center; justify-content:center; gap:4px; width:100%; margin-top:8px; padding:6px; font:inherit; font-size:0.85em; color:${C.muted}; background:transparent; border:0; border-radius:8px; cursor:pointer; }
       .more:hover { background:rgba(127,127,127,0.1); color:${C.text}; }
       .more ha-icon { --mdc-icon-size:18px; }

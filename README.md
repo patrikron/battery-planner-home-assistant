@@ -42,6 +42,8 @@ Alla värden kan ändras efteråt under Konfigurera.
 | `binary_sensor.batteriplanerare_batteri_laddar_fran_natet_nu` | `on` när planen laddar batteriet från nätet den här timmen |
 | `sensor.batteriplanerare_batterioverskott` | kWh som batteriet har över reserven innan det laddas nästa gång, med buffert för prognosfel |
 | `binary_sensor.batteriplanerare_element_far_kora_pa_batteriet` | `on` när överskottet räcker till den inställda effekten i minst en timme |
+| `switch.batteriplanerare_tillat_export` | Snabbinställning för "Tillåt försäljning från batteriet" (samma som under Konfigurera) |
+| `switch.batteriplanerare_salj_nu` | Säljer från det virtuella batteriet resten av timmen, ner till reserven. Stängs av själv vid nästa timme. Styr ingenting i skuggläget |
 
 ## Element på batteriöverskott (valfritt)
 
