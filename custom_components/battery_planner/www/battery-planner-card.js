@@ -26,6 +26,8 @@ const C = {
   pricePast: "rgba(160,160,170,0.15)",
   now: "#ff5f6d",
   sell: "#7bd88f",
+  sun: "#ffc61a",
+  sunHouse: "#fff1a8",
 };
 
 const ACTION_TXT = { charge: "Laddar", discharge: "Levererar", idle: "Väntar" };
@@ -311,7 +313,9 @@ class BatteryPlannerCard extends HTMLElement {
           : this._chart(shown, view === "next" ? now : null)}
         ${view === "history" ? "" : `<div class="legend">
           <span><i class="sw price"></i>Elpris</span>
-          <span><i class="sw ch"></i>Laddning</span>
+          <span><i class="sw sunh"></i>Sol till huset</span>
+          <span><i class="sw sun"></i>Sol till batteriet</span>
+          <span><i class="sw ch"></i>Laddning från nätet</span>
           <span><i class="sw dis"></i>Till huset</span>
           <span><i class="sw sell"></i>Såld till nätet</span>
           <span><i class="sw soc"></i>Laddnivå</span>
@@ -415,7 +419,9 @@ class BatteryPlannerCard extends HTMLElement {
       ${this._chart(rows, null)}
       <div class="legend">
         <span><i class="sw price"></i>Elpris</span>
-        <span><i class="sw ch"></i>Laddning</span>
+        <span><i class="sw sunh"></i>Sol till huset</span>
+          <span><i class="sw sun"></i>Sol till batteriet</span>
+          <span><i class="sw ch"></i>Laddning från nätet</span>
         <span><i class="sw dis"></i>Till huset</span>
         <span><i class="sw sell"></i>Såld till nätet</span>
         <span><i class="sw soc"></i>Laddnivå</span>
@@ -465,7 +471,8 @@ class BatteryPlannerCard extends HTMLElement {
     const W = 600, H = 226, L = 40, R = 40, T = 28, B = 26;
     const n = plan.length, bw = (W - L - R) / n;
     const maxP = Math.max(...plan.map((r) => r.price), 1);
-    const maxE = Math.max(...plan.map((r) => Math.max(r.grid_charge + r.solar_charge, (r.to_load || 0) + (r.to_grid || 0))), 1);
+    const sunHouse = (r) => (r.pv !== undefined && r.pv !== null && r.cons !== undefined ? Math.min(r.pv, r.cons) : 0);
+    const maxE = Math.max(...plan.map((r) => Math.max(r.grid_charge + r.solar_charge, sunHouse(r) + (r.to_load || 0) + (r.to_grid || 0))), 1);
     const socMax = Math.max(...plan.map((r) => r.soc_end), 1);
     const midY = T + (H - T - B) * 0.62; // price above, energy bars around baseline
     const py = (v) => midY - (v / maxP) * (midY - T);
@@ -477,11 +484,20 @@ class BatteryPlannerCard extends HTMLElement {
       const x = L + i * bw;
       const t = new Date(r.start);
       bars += `<rect x="${x + bw * 0.12}" y="${py(r.price)}" width="${bw * 0.76}" height="${midY - py(r.price)}" rx="2" fill="${C.price}"/>`;
-      const ch = r.grid_charge + r.solar_charge, house = r.to_load || 0, sold = r.to_grid || 0;
-      if (ch > 0.05) energy += `<rect x="${x + bw * 0.2}" y="${midY + 2}" width="${bw * 0.6}" height="${eh(ch)}" rx="2" fill="${C.cyan}"/>`;
-      // Discharge: to the house first (amber), what is sold to the grid stacked below it (green)
-      if (house > 0.05) energy += `<rect x="${x + bw * 0.2}" y="${midY + 2}" width="${bw * 0.6}" height="${eh(house)}" rx="2" fill="${C.amber}"/>`;
-      if (sold > 0.05) energy += `<rect x="${x + bw * 0.2}" y="${midY + 2 + (house > 0.05 ? eh(house) : 0)}" width="${bw * 0.6}" height="${eh(sold)}" rx="2" fill="${C.sell}"/>`;
+      const house = r.to_load || 0, sold = r.to_grid || 0, sun = sunHouse(r);
+      // Energy bars hang below the baseline, stacked: the sun's share of the house (pale yellow),
+      // then what the battery takes in (solar yellow, grid cyan) or gives out (house amber, sold green)
+      let y = midY + 2;
+      const seg = (v, fill) => {
+        if (v <= 0.05) return;
+        energy += `<rect x="${x + bw * 0.2}" y="${y}" width="${bw * 0.6}" height="${eh(v)}" rx="2" fill="${fill}"/>`;
+        y += eh(v);
+      };
+      seg(sun, C.sunHouse);
+      seg(r.solar_charge, C.sun);
+      seg(r.grid_charge, C.cyan);
+      seg(house, C.amber);
+      seg(sold, C.sell);
       hits += `<rect class="hit" data-hour="${i}" x="${x}" y="${T - 6}" width="${bw}" height="${H - B - T + 6}"/>`;
       if (i % 3 === 0) labels += `<text x="${x + bw / 2}" y="${H - 8}" text-anchor="middle" class="ax">${hh(t)}</text>`;
       if (i > 0 && t.getHours() === 0) {
@@ -530,9 +546,12 @@ class BatteryPlannerCard extends HTMLElement {
     out.push(row("Köppris", kr(r.price), "price"));
     if (r.sell !== undefined && r.sell !== null) out.push(row("Säljpris", kr(r.sell)));
     if (r.cons !== undefined) out.push(row("Förbrukning", k(r.cons)));
-    if (r.pv !== undefined && r.pv !== null) out.push(row("Sol", k(r.pv)));
+    if (r.pv !== undefined && r.pv !== null) {
+      out.push(row("Sol", k(r.pv)));
+      if (r.cons !== undefined && Math.min(r.pv, r.cons) > 0.05) out.push(row("Sol till huset", k(Math.min(r.pv, r.cons)), "sunh"));
+    }
     if (r.grid_charge > 0.05) out.push(row("Laddar från nätet", k(r.grid_charge), "ch"));
-    if (r.solar_charge > 0.05) out.push(row("Laddar från sol", k(r.solar_charge), "ch"));
+    if (r.solar_charge > 0.05) out.push(row("Laddar från sol", k(r.solar_charge), "sun"));
     if ((r.to_load || 0) > 0.05) out.push(row("Till huset", k(r.to_load), "dis"));
     if ((r.to_grid || 0) > 0.05) out.push(row("Såld till nätet", k(r.to_grid) + (r.sell ? ` · ${fmtKr(r.to_grid * r.sell)}` : ""), "sell"));
     if (r.grid_charge + r.solar_charge <= 0.05 && (r.to_load || 0) + (r.to_grid || 0) <= 0.05) out.push(row("Batteriet", "står still"));
@@ -595,7 +614,7 @@ class BatteryPlannerCard extends HTMLElement {
       .chart .ax { font-size:11px; fill:${C.muted}; }
       .legend { display:flex; flex-wrap:wrap; gap:14px; font-size:0.75em; color:${C.muted}; margin:4px 0 10px; }
       .sw { display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:5px; vertical-align:-1px; }
-      .sw.price { background:${C.price}; } .sw.ch { background:${C.cyan}; } .sw.dis { background:${C.amber}; } .sw.sell { background:${C.sell}; }
+      .sw.price { background:${C.price}; } .sw.ch { background:${C.cyan}; } .sw.dis { background:${C.amber}; } .sw.sell { background:${C.sell}; } .sw.sun { background:${C.sun}; } .sw.sunh { background:${C.sunHouse}; }
       .sw.soc { background:#fff; height:2px; vertical-align:3px; }
       .sw.now { background:${C.now}; width:2px; }
       .chart .nowtxt { font-size:10px; font-weight:600; fill:#fff; }

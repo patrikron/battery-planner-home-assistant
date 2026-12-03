@@ -670,6 +670,8 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "grid_charge": round(drawn - solar_in, 2), "solar_charge": round(solar_in, 2),
                 "to_load": round(to_load, 2), "to_grid": round(delivered - to_load, 2),
                 "soc_end": round(soc, 2), "saving": round(cost_without - cost_with, 2),
+                "cons": round(self._cons(hist[t]), 2),
+                "pv": None if hist[t].get("pv") is None else round(hist[t]["pv"], 2),
             }])[-HOURS_KEEP:]
             self.state["throughput"] = round(float(self.state["throughput"]) + delivered, 3)
             day = t.date().isoformat()
