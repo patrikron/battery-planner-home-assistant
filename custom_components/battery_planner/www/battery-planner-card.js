@@ -13,7 +13,7 @@
  * type: custom:battery-planner-health-card     solprognosens källa och batteriets slitage
  * entity: sensor.batteriplanerare_plan   (valfri, standard)
  */
-const CARD_VERSION = "0.8.0";
+const CARD_VERSION = "0.8.1";
 
 const C = {
   bg: "var(--ha-card-background, var(--card-background-color, #14161b))",
@@ -200,8 +200,19 @@ class BatteryPlannerCard extends HTMLElement {
           return;
         }
         if (this._tipI !== null && this._tipI !== undefined && !(e.target.closest && e.target.closest(".tip"))) this._showTip(null);
+        // "Sälj nu" asks once more before it starts; stopping needs no confirmation
+        const ask = e.target.closest && e.target.closest("[data-ask-sell]");
+        if (ask) {
+          this._askSell(true);
+          return;
+        }
+        if (e.target.closest && e.target.closest("[data-cancel-sell]")) {
+          this._askSell(false);
+          return;
+        }
         const tg = e.target.closest && e.target.closest("[data-toggle]");
         if (tg) {
+          if (tg.dataset.confirm !== undefined) this._askSell(false);
           if (this._hass) this._hass.callService("switch", "toggle", { entity_id: tg.dataset.toggle });
           return;
         }
@@ -344,6 +355,14 @@ class BatteryPlannerCard extends HTMLElement {
     if (this._tipI !== null && this._tipI !== undefined) this._showTip(this._tipI);
   }
 
+  /** Show or hide the confirmation step for "Sälj nu". It goes away by itself after 8 seconds. */
+  _askSell(on) {
+    clearTimeout(this._confirmTimer);
+    this._confirmSell = on;
+    if (on) this._confirmTimer = setTimeout(() => this._askSell(false), 8000);
+    this._render();
+  }
+
   /** Quick settings: allow export and "Sälj nu" (both only affect the planner in shadow mode). */
   _controls() {
     const c = this._config;
@@ -356,9 +375,15 @@ class BatteryPlannerCard extends HTMLElement {
       ${exp ? `<button class="ctrl ${expOn ? "on" : ""}" data-toggle="${c.export_entity}" aria-pressed="${expOn}"
         title="Får planen sälja från batteriet när det lönar sig">
         <ha-icon icon="mdi:transmission-tower-export"></ha-icon>Export ${expOn ? "på" : "av"}</button>` : ""}
-      ${sell ? `<button class="ctrl ${sellOn ? "on sell" : ""}" data-toggle="${c.sell_now_entity}" aria-pressed="${sellOn}"
-        title="${sellOn ? "Säljer resten av timmen. Tryck för att sluta." : "Sälj från batteriet resten av timmen, ner till reserven"}">
-        <ha-icon icon="mdi:cash-fast"></ha-icon>${sellOn ? "Säljer nu · stoppa" : "Sälj nu"}</button>` : ""}
+      ${!sell ? "" : sellOn
+        ? `<button class="ctrl on sell" data-toggle="${c.sell_now_entity}" aria-pressed="true" title="Säljer resten av timmen. Tryck för att sluta.">
+            <ha-icon icon="mdi:cash-fast"></ha-icon>Säljer nu · stoppa</button>`
+        : this._confirmSell
+          ? `<button class="ctrl confirm" data-toggle="${c.sell_now_entity}" data-confirm title="Startar försäljningen">
+              <ha-icon icon="mdi:cash-fast"></ha-icon>Bekräfta: sälj resten av timmen</button>
+            <button class="ctrl" data-cancel-sell>Avbryt</button>`
+          : `<button class="ctrl" data-ask-sell aria-pressed="false" title="Sälj från batteriet resten av timmen, ner till reserven. Du får bekräfta först.">
+              <ha-icon icon="mdi:cash-fast"></ha-icon>Sälj nu</button>`}
     </div>`;
   }
 
@@ -639,6 +664,8 @@ class BatteryPlannerCard extends HTMLElement {
       .ctrl.on ha-icon { color:${C.cyan}; }
       .ctrl.sell { border-color:${C.sell}; }
       .ctrl.sell ha-icon { color:${C.sell}; }
+      .ctrl.confirm { color:#000; background:${C.sell}; font-weight:600; }
+      .ctrl.confirm ha-icon { color:#000; }
       .more { display:flex; align-items:center; justify-content:center; gap:4px; width:100%; margin-top:8px; padding:6px; font:inherit; font-size:0.85em; color:${C.muted}; background:transparent; border:0; border-radius:8px; cursor:pointer; }
       .more:hover { background:rgba(127,127,127,0.1); color:${C.text}; }
       .more ha-icon { --mdc-icon-size:18px; }
