@@ -35,7 +35,7 @@ class BatteryParams:
     step_kwh: float = 0.25         # state of charge resolution
     high_soc: float = 0.8          # fraction above which standing charge is discouraged
     hold_cost: float = 0.0         # kr per kWh and hour kept above high_soc (not part of reported cost)
-    idle_kw: float = 0.0           # the battery system's own consumption, drawn every hour it is on
+    idle_kw: float = 0.0           # the battery system's own consumption, drawn every hour it is awake
 
     @property
     def lo(self) -> float:
@@ -97,14 +97,32 @@ def without_battery(imp: float, exp: float, pv: float | None, b_in: float, b_out
     return max(0.0, imp - grid_charge + b_out - sold), max(0.0, exp - sold + pv_charge)
 
 
-def idle_cost(price: float, bp: BatteryParams, share: float = 1.0) -> float:
-    """What the battery system's own consumption (inverter, BMS, heating) costs in one hour.
+def awake(soc_start: float, soc_end: float, bp: BatteryParams) -> bool:
+    """Is the battery system awake this hour: charging, discharging or holding above the reserve?
 
-    It is drawn whatever the battery does, also while it waits, so it lowers the saving but
-    does not move charging between hours. It is counted at the hour's buy price: energy taken
-    from the battery for it would otherwise have replaced a purchase.
+    An inverter left in Load first with the battery empty at the reserve goes to sleep and
+    draws nothing (a Growatt MID-XH after about 45 minutes), so such an hour has no idle cost.
+    """
+    return abs(soc_end - soc_start) > 1e-6 or soc_start > bp.lo + 1e-6
+
+
+def idle_cost(price: float, bp: BatteryParams, share: float = 1.0) -> float:
+    """What the battery system's own consumption (inverter, BMS, heating) costs in an awake hour.
+
+    It is counted at the hour's buy price: energy taken from the battery for it would otherwise
+    have replaced a purchase. Use ``hour_idle()`` for an hour where the battery may sleep.
     """
     return bp.idle_kw * share * price
+
+
+def hour_idle(price: float, bp: BatteryParams, soc_start: float, soc_end: float, share: float = 1.0) -> float:
+    """Idle cost of an hour that goes from ``soc_start`` to ``soc_end``: 0 when the battery sleeps.
+
+    Because it depends on the state, the plan avoids keeping the battery awake for little gain:
+    it discharges in blocks and then lets the battery sleep at the reserve, and charges from the
+    grid only when the price difference also pays for the hours spent waiting.
+    """
+    return idle_cost(price, bp, share) if awake(soc_start, soc_end, bp) else 0.0
 
 
 def _transition(a: float, b: float, h: int, price, sell, load, surplus, grid_room, bp: BatteryParams,
@@ -121,7 +139,7 @@ def _transition(a: float, b: float, h: int, price, sell, load, surplus, grid_roo
         grid = drawn - solar
         if grid > grid_room[h] + 1e-9:
             return None
-        cost = base + grid * p + solar * s + idle_cost(p, bp)
+        cost = base + grid * p + solar * s + idle_cost(p, bp)  # charging: awake
         return cost, (grid, solar, 0.0, 0.0)
     if delta < -1e-9:
         delivered = -delta * bp.eff_discharge
@@ -135,9 +153,9 @@ def _transition(a: float, b: float, h: int, price, sell, load, surplus, grid_roo
             return None
         if bp.export_limit_kwh is not None and to_grid > 1e-6 and to_grid + S > bp.export_limit_kwh + 1e-9:
             return None
-        cost = base - to_load * p - to_grid * s + delivered * bp.wear_cost + idle_cost(p, bp)
+        cost = base - to_load * p - to_grid * s + delivered * bp.wear_cost + idle_cost(p, bp)  # discharging: awake
         return cost, (0.0, 0.0, to_load, to_grid)
-    return base + idle_cost(p, bp), (0.0, 0.0, 0.0, 0.0)
+    return base + hour_idle(p, bp, a, b), (0.0, 0.0, 0.0, 0.0)
 
 
 def optimize(price, sell, load, surplus, grid_room, soc0: float, bp: BatteryParams,
@@ -234,8 +252,9 @@ def sell_hour(soc: float, price: float, sell: float, load: float, surplus: float
         to_grid = max(0.0, min(to_grid, bp.export_limit_kwh - surplus))
     delivered = to_load + to_grid
     base = load * price - surplus * sell
-    cost = base - to_load * price - to_grid * sell + delivered * bp.wear_cost + idle_cost(price, bp)
-    return HourPlan(0, soc, soc - delivered / bp.eff_discharge, 0.0, 0.0, to_load, to_grid, cost, base)
+    end = soc - delivered / bp.eff_discharge
+    cost = base - to_load * price - to_grid * sell + delivered * bp.wear_cost + hour_idle(price, bp, soc, end)
+    return HourPlan(0, soc, end, 0.0, 0.0, to_load, to_grid, cost, base)
 
 
 def apply_hour(planned: HourPlan, soc: float, price: float, sell: float, load: float, surplus: float,
@@ -341,15 +360,17 @@ def expected_saving(hours: list[HourPlan], soc0: float, stock_kwh: float, stock_
 
     Each hour is run through ``apply_hour()`` with the forecast load and surplus, and the
     energy in the battery is valued with ``stock_step()``, so the figure is comparable with
-    the day's booked saving. The battery's own consumption is taken off every hour. ``price``/``sell``/``load``/``surplus``/``grid_room`` are lists
-    with one value per hour in ``hours``.
+    the day's booked saving. The battery's own consumption is taken off every hour it is awake
+    (``hour_idle()``). ``price``/``sell``/``load``/``surplus``/``grid_room`` are lists with one
+    value per hour in ``hours``.
     """
     soc, total = soc0, 0.0
     kwh, value = stock_kwh, stock_value
     for k, hp in enumerate(hours):
+        before = soc
         soc, cost_with, cost_without = apply_hour(
             hp, soc, price[k], sell[k], load[k], surplus[k], grid_room[k], bp
         )
         kwh, value, d_value = stock_step(kwh, value, soc - bp.lo, cost_with - cost_without)
-        total += cost_without - cost_with + d_value - idle_cost(price[k], bp)
+        total += cost_without - cost_with + d_value - hour_idle(price[k], bp, before, soc)
     return total
