@@ -17,7 +17,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from homeassistant.util import dt as dt_util
 
 from .const import (
-    CONF_ALLOW_EXPORT, CONF_CAPACITY, CONF_EFFICIENCY, CONF_EXPORT_ENTITY, CONF_FIRE_ENTITY,
+    CONF_ALLOW_EXPORT, CONF_CAPACITY, CONF_EFFICIENCY, CONF_EXPORT_ENTITY, CONF_FIRE_ENTITY, CONF_IDLE_W,
     CONF_FIRE_THRESHOLD, CONF_FUSE_A, CONF_HEATING_ENTITIES, CONF_OUTDOOR_ENTITY, CONF_WEATHER_ENTITY,
     CONF_IMPORT_ENTITY, CONF_MAX_CHARGE, CONF_MAX_DISCHARGE, CONF_MIN_SOC, CONF_PRICE_ENTITY,
     CONF_SELL_ENTITY, CONF_SELL_BUFFER, CONF_SELL_MARGIN, CONF_WEAR_COST, DEFAULTS, DOMAIN, FORECAST_WEEKS, HISTORY_DAYS,
@@ -34,7 +34,8 @@ from .forecast import (
     hours_since_fire, learn_fire_factors, typical_fire_hours, update_correction,
 )
 from .optimizer import (
-    BatteryParams, HourPlan, PlanResult, apply_hour, expected_saving, optimize, sell_hour, spare_energy, stock_step,
+    BatteryParams, HourPlan, PlanResult, apply_hour, expected_saving, idle_cost, optimize, sell_hour, spare_energy,
+    stock_step,
 )
 from .phase_guard import PhaseGuard, imbalance_factors, kw_to_phase_a, phase_a_to_kw, room_kwh
 
@@ -111,6 +112,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             eff_charge=eff ** 0.5,
             eff_discharge=eff ** 0.5,
             wear_cost=float(self._opt(CONF_WEAR_COST)),
+            idle_kw=float(self._opt(CONF_IDLE_W) or 0) / 1000,
             allow_export=bool(self._opt(CONF_ALLOW_EXPORT)),
             sell_margin=float(self._opt(CONF_SELL_MARGIN)),
             sell_buffer=float(self._opt(CONF_SELL_BUFFER)) / 100,
@@ -661,6 +663,9 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 stock["kwh"], stock["value"], soc - bp.lo, cost_with - cost_without
             )
             cost_with -= d_value
+            # The battery's own consumption, drawn every hour whatever it does
+            idle = idle_cost(prices[t], bp)
+            cost_with += idle
             # What the battery actually did this hour, split the same way as apply_hour()
             drawn = max(0.0, soc - soc_before) / bp.eff_charge
             solar_in = min(surplus, drawn)
@@ -680,7 +685,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             pv_act = hist[t].get("pv")
             for key, val in (("solar", cost_without), ("batt", cost_with), ("load_act", self._cons(hist[t])),
                              ("imp", load), ("exp", surplus),
-                             ("dis", delivered), ("wear", delivered * bp.wear_cost)):
+                             ("dis", delivered), ("wear", delivered * bp.wear_cost), ("idle", idle)):
                 d[key] = round(d.get(key, 0.0) + val, 3)
             if pv_act is not None:
                 d["grid"] = round(d.get("grid", 0.0) + self._cons(hist[t]) * prices[t], 3)
@@ -707,6 +712,8 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "cykler_per_ar": round(365 * per_day / usable) if per_day is not None else None,
             "slitagekostnad": bp.wear_cost,
             "slitage_kr": round(sum(d.get("wear", 0.0) for d in days.values()), 1),
+            "egenforbrukning_w": round(bp.idle_kw * 1000),
+            "egenforbrukning_kr": round(sum(d.get("idle", 0.0) for d in days.values()), 1),
             "max_laddniva": round(100 * bp.max_soc),
         }
         if life > 0:

@@ -1,0 +1,65 @@
+"""The battery system's own consumption is a cost every hour, whatever the battery does."""
+
+from datetime import timedelta
+
+from homeassistant.util import dt as dt_util
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+from custom_components.battery_planner.const import DOMAIN
+from custom_components.battery_planner.coordinator import BatteryPlannerCoordinator
+from custom_components.battery_planner.optimizer import (
+    BatteryParams, HourPlan, expected_saving, idle_cost, optimize, sell_hour,
+)
+
+PRICE = [1.0, 1.0, 3.0, 3.0, 1.5, 2.0]
+SELL = [0.5] * 6
+LOAD = [1.0, 1.0, 3.0, 3.0, 1.0, 1.0]
+ZERO = [0.0] * 6
+ROOM = [11.0] * 6
+
+
+def _bp(idle_kw=0.0):
+    return BatteryParams(capacity_kwh=10, min_soc=0.1, wear_cost=0.1, idle_kw=idle_kw)
+
+
+def test_idle_costs_every_hour_but_moves_nothing():
+    base = optimize(PRICE, SELL, LOAD, ZERO, ROOM, 1.0, _bp())
+    idle = optimize(PRICE, SELL, LOAD, ZERO, ROOM, 1.0, _bp(0.3))
+    assert [(h.soc_start, h.soc_end) for h in idle.hours] == [(h.soc_start, h.soc_end) for h in base.hours]
+    assert abs(idle.total_cost - base.total_cost - 0.3 * sum(PRICE)) < 1e-9
+    assert abs(idle.total_cost_without - base.total_cost_without) < 1e-9
+    assert abs(base.saving - idle.saving - 0.3 * sum(PRICE)) < 1e-9
+
+
+def test_sell_hour_and_expected_saving_take_off_idle():
+    a = sell_hour(5.0, 3.0, 1.0, 1.0, 0.0, _bp())
+    b = sell_hour(5.0, 3.0, 1.0, 1.0, 0.0, _bp(0.5))
+    assert abs(b.cost - a.cost - 1.5) < 1e-9
+    hours = [HourPlan(0, 5.0, 5.0), HourPlan(1, 5.0, 5.0)]
+    args = (hours, 5.0, 0.0, 0.0, [2.0, 3.0], [0.0, 0.0], [1.0, 1.0], [0.0, 0.0], [11.0, 11.0])
+    assert abs(expected_saving(*args, _bp()) - expected_saving(*args, _bp(0.2)) - 0.2 * 5.0) < 1e-9
+    assert idle_cost(2.0, _bp(0.3), 0.5) == 0.3 * 0.5 * 2.0
+
+
+async def test_booked_hour_pays_for_idle(hass):
+    entry = MockConfigEntry(domain=DOMAIN, data={"capacity_kwh": 10, "min_soc_pct": 10, "wear_cost": 0.0},
+                            options={"idle_consumption_w": 250})
+    entry.add_to_hass(hass)
+    c = BatteryPlannerCoordinator(hass, entry)
+
+    async def _empty():
+        return None
+
+    c._store.async_load = _empty
+    await c.async_load()
+    c.async_shutdown_listeners()
+    bp = c.params
+    assert abs(bp.idle_kw - 0.25) < 1e-9
+    t = dt_util.now().replace(minute=0, second=0, microsecond=0) - timedelta(hours=1)
+    c.state["last_hour"] = (t - timedelta(hours=1)).isoformat()
+    c.state["soc"] = 5.0
+    c._book_finished_hours({t: {"imp": 1.0, "exp": 0.0, "heat": 0.0, "pv": None}}, {t: 2.0}, {t: 0.5}, bp)
+    day = t.date().isoformat()
+    assert abs(c.state["savings"][day] + 0.5) < 1e-9          # 0.25 kWh at 2 kr, nothing else happened
+    assert abs(c.state["days"][day]["idle"] - 0.5) < 1e-9
+    assert c.state["soc"] == 5.0
