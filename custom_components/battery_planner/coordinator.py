@@ -26,6 +26,7 @@ from .const import (
     CONF_CAR_SOC_ENTITY, CONF_CAR_TARGET_ENTITY, CONF_VVB_ENERGY_ENTITY, CONF_VVB_PLAN_ENTITY,
     CONF_PV_ENTITY, CONF_USE_SOLAR_FORECAST, CONF_MAX_SOC, CONF_BATTERY_PRICE, CONF_LIFETIME_MWH,
     HIGH_SOC, HOLD_COST, CONF_SPARE_HEAT_KW, CONF_SPARE_BUFFER, SPARE_OFF_HOURS,
+    CONF_SOC_ENTITY, CONF_BATT_IN_ENTITY, CONF_BATT_OUT_ENTITY,
     CONF_PHASE_ENTITIES, CONF_PHASE_MARGIN, GUARD_HOLD_S, GUARD_RECOVER_S, GUARD_STEP_PCT,
 )
 from .loads import car_need_kwh, next_ready_by, schedule_car, spans, vvb_schedule
@@ -35,7 +36,7 @@ from .forecast import (
 )
 from .optimizer import (
     BatteryParams, HourPlan, PlanResult, apply_hour, expected_saving, idle_cost, optimize, sell_hour, spare_energy,
-    stock_step,
+    stock_step, without_battery,
 )
 from .phase_guard import PhaseGuard, imbalance_factors, kw_to_phase_a, phase_a_to_kw, room_kwh
 
@@ -286,8 +287,9 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         outdoor, fire = self._opt(CONF_OUTDOOR_ENTITY), self._opt(CONF_FIRE_ENTITY)
         vvb_e, car_e = self._opt(CONF_VVB_ENERGY_ENTITY), self._opt(CONF_CAR_ENERGY_ENTITY)
         pv_e = self._opt(CONF_PV_ENTITY)
+        b_in_e, b_out_e = self._opt(CONF_BATT_IN_ENTITY), self._opt(CONF_BATT_OUT_ENTITY)
         phases = self._phase_ids if len(self._phase_ids) == 3 else []
-        ids = {imp, exp, *heating, *phases} | {e for e in (outdoor, fire, vvb_e, car_e, pv_e) if e}
+        ids = {imp, exp, *heating, *phases} | {e for e in (outdoor, fire, vvb_e, car_e, pv_e, b_in_e, b_out_e) if e}
         start = dt_util.utcnow() - timedelta(days=HISTORY_DAYS)
         stats = await get_instance(self.hass).async_add_executor_job(
             statistics_during_period, self.hass, start, None, ids, "hour", None, {"change", "mean"}
@@ -310,14 +312,20 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         ro, rf = rows(outdoor, "mean"), rows(fire, "mean")
         rv, rc = rows(vvb_e, "change"), rows(car_e, "change")
         rp = rows(pv_e, "change")
+        rbi, rbo = rows(b_in_e, "change"), rows(b_out_e, "change")
         if phases:
             self._imbalance = imbalance_factors([{t: abs(v) for t, v in rows(p, "mean").items()} for p in phases])
         out = {}
-        for t, v in ri.items():
+        for t, raw_imp in ri.items():
+            raw_exp = re_.get(t, 0.0)
+            pv = rp.get(t, 0.0) if pv_e else None
+            # A real battery makes the grid meter show less than the house used. Plan and
+            # simulate against the house without it, and keep the meter for the real saving.
+            v, e = without_battery(raw_imp, raw_exp, pv, rbi.get(t, 0.0), rbo.get(t, 0.0))
             h = sum(x.get(t, 0.0) for x in heat) if heat else 0.0
-            out[t] = {"imp": v, "exp": re_.get(t, 0.0), "heat": min(h, v + re_.get(t, 0.0) + 20),
+            out[t] = {"imp": v, "exp": e, "heat": min(h, v + e + 20),
                       "out": ro.get(t), "fire": rf.get(t), "vvb": rv.get(t, 0.0), "car": rc.get(t, 0.0),
-                      "pv": rp.get(t, 0.0) if pv_e else None}
+                      "pv": pv, "imp_raw": raw_imp, "exp_raw": raw_exp}
         return out
 
     async def _outdoor_forecast(self, horizon: list[datetime], fallback: float | None) -> list[float]:
@@ -682,6 +690,11 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             day = t.date().isoformat()
             self.state["savings"][day] = round(self.state["savings"].get(day, 0.0) + cost_without - cost_with, 3)
             d = self.state["days"].setdefault(day, {})
+            # What the real battery saved: the meter against the house without the battery
+            raw_imp, raw_exp = hist[t].get("imp_raw", load), hist[t].get("exp_raw", surplus)
+            if abs(raw_imp - load) > 1e-9 or abs(raw_exp - surplus) > 1e-9:
+                d["real"] = round(d.get("real", 0.0) + (load - raw_imp) * prices[t]
+                                  - (surplus - raw_exp) * sells.get(t, 0.0), 3)
             pv_act = hist[t].get("pv")
             for key, val in (("solar", cost_without), ("batt", cost_with), ("load_act", self._cons(hist[t])),
                              ("imp", load), ("exp", surplus),
@@ -762,6 +775,8 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "plan": self.state["plan"],
             "history": self.state["hours"],
             "current_action": cur["action"] if cur else None,
+            "real_soc_pct": self._float_state(self._opt(CONF_SOC_ENTITY)) if self._opt(CONF_SOC_ENTITY) else None,
+            "real_saving_today": days.get(today.isoformat(), {}).get("real"),
             "soc_kwh": round(float(self.state["soc"]), 2),
             "soc_pct": round(100 * float(self.state["soc"]) / self.params.capacity_kwh, 1),
             "saving_today": round(sav.get(today.isoformat(), 0.0), 2),

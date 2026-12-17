@@ -13,7 +13,7 @@
  * type: custom:battery-planner-health-card     solprognosens källa och batteriets slitage
  * entity: sensor.batteriplanerare_plan   (valfri, standard)
  */
-const CARD_VERSION = "0.8.2";
+const CARD_VERSION = "0.9.0";
 
 const C = {
   bg: "var(--ha-card-background, var(--card-background-color, #14161b))",
@@ -296,6 +296,8 @@ class BatteryPlannerCard extends HTMLElement {
     const todayFc = st.attributes.beraknad_besparing_idag;
     const tomFc = st.attributes.beraknad_besparing_imorgon;
     const shadow = st.attributes.lage === "skugga";
+    const realSoc = st.attributes.riktig_laddniva;
+    const realSaving = st.attributes.riktig_besparing_idag;
     const heat = st.attributes.uppvarmning || {};
     const car = st.attributes.elbil || {};
     const vvb = st.attributes.varmvatten || {};
@@ -310,7 +312,7 @@ class BatteryPlannerCard extends HTMLElement {
         </div>
         <div class="stats">
           ${this._ring(soc)}
-          <div class="kv"><div class="k">I batteriet</div><div class="v">${socKwh !== null ? socKwh.toLocaleString("sv-SE", { maximumFractionDigits: 1 }) + " kWh" : "–"}</div></div>
+          <div class="kv"><div class="k">I batteriet</div><div class="v">${socKwh !== null ? socKwh.toLocaleString("sv-SE", { maximumFractionDigits: 1 }) + " kWh" : "–"}</div>${realSoc !== undefined && realSoc !== null ? `<div class="fc" title="Laddnivån i det riktiga batteriet. Planen räknar på det virtuella i skuggläget.">riktigt ${Math.round(realSoc)} %${realSaving !== undefined && realSaving !== null ? ` · sparat ${fmtKr(realSaving)}` : ""}</div>` : ""}</div>
           <div class="kv"><div class="k">Sparat idag</div><div class="v accent">${fmtKr(today)}</div>${todayFc !== undefined && todayFc !== null ? `<div class="fc" title="Sparat hittills plus det planen räknar med under resten av dagen">beräknat ${fmtKr(todayFc)}</div>` : ""}</div>
           <div class="kv"><div class="k">Denna månad</div><div class="v">${fmtKr(month)}</div></div>
         </div>

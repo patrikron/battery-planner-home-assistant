@@ -79,6 +79,24 @@ class PlanResult:
         return self.total_cost_without - self.total_cost
 
 
+def without_battery(imp: float, exp: float, pv: float | None, b_in: float, b_out: float) -> tuple[float, float]:
+    """Grid import and export of an hour as they would have been without the real battery.
+
+    The house's own consumption is imp + pv + out - in - exp. Charging is taken from the solar
+    energy left over after the house (that energy would have been exported), the rest from the
+    grid. Discharging is first taken as the hour's export (the battery sold it), the rest went
+    to the house and replaced a purchase. imp - exp changes by exactly out - in.
+    """
+    b_in, b_out = max(0.0, b_in), max(0.0, b_out)
+    if b_in == 0 and b_out == 0:
+        return imp, exp
+    house = max(0.0, imp + (pv or 0.0) + b_out - b_in - exp)
+    pv_charge = min(b_in, max(0.0, (pv or 0.0) - house))
+    grid_charge = b_in - pv_charge
+    sold = min(b_out, exp)
+    return max(0.0, imp - grid_charge + b_out - sold), max(0.0, exp - sold + pv_charge)
+
+
 def idle_cost(price: float, bp: BatteryParams, share: float = 1.0) -> float:
     """What the battery system's own consumption (inverter, BMS, heating) costs in one hour.
 
