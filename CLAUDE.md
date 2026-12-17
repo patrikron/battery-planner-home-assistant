@@ -4,7 +4,7 @@ Läs hela filen innan du ändrar något. Repot är publikt: skriv bara teknisk i
 
 ## Komponenten
 
-En egen custom integration, `battery_planner` ("Batteriplanerare"). Version i koden: **0.10.1**.
+En egen custom integration, `battery_planner` ("Batteriplanerare"). Version i koden: **0.10.2**.
 
 - **Skuggläge:** planerar och simulerar ett virtuellt batteri, men styr ingenting. Skuggläget får aldrig ändra något i Home Assistant.
 - **Styrläge** (`control.py`, 0.10.0): eget val `control_mode` = `av` (standard), `natladdning` eller `hela_dygnet`. Bara då skrivs något till växelriktaren. Undantag: med `state["control"]["owned"]` stänger skuggläget en gång av planerarens egen slot och nätladdningen.
@@ -51,7 +51,7 @@ MID-XH laddar och levererar med största sannolikhet lika mycket på alla tre fa
 
 ## Att göra
 
-1. **Styrläget** finns sedan 0.10.0 men är inte testat mot hårdvara över tid. Testa "bara nätladdningen" några nätter innan "hela dygnet". Lärdomar från Growatt via Solar Assistant: lägesbyte slår igenom på cirka 10 s, nätladdning och stoppnivåer är globala, en Grid first-stoppnivå över laddnivån ger nätladdning, en slot med start > slut går över midnatt, och Grid first 0 % drar cirka 170 W ur batteriet.
+1. **Styrläget** finns sedan 0.10.0 men är inte testat mot hårdvara över tid. Testa "bara nätladdningen" några nätter innan "hela dygnet". Lärdomar från Growatt via Solar Assistant: lägesbyte slår igenom på cirka 10 s, nätladdning och stoppnivåer är globala, en Grid first-stoppnivå över laddnivån ger nätladdning, en slot med start > slut går över midnatt, Grid first 0 % drar cirka 170 W ur batteriet, och `grid_first_discharge_rate` begränsar urladdningen även i Load first (0 % = batteriet täcker inte huset, verifierat 17 dec). Styrläget "hela dygnet" sätter därför tillbaka 100 % vid Load first; "bara nätladdningen" rör den inte, kortet varnar när den är 0 %.
 2. **Säkringsskydd per fas:** ska flytta till fasbalanseraren. Tills dess skriver styrläget `PhaseGuard` gräns till laddtakten.
 3. **Batteritemperatur och kvartsupplösning** (bess-manager planerar per 15 minuter).
 4. **Små nätladdningar mitt på dagen:** planen lägger ibland in 0,05–0,2 kWh nätladdning kl. 11–14. Det beror på avrundning till 0,25 kWh-steg och bör städas bort.
@@ -63,7 +63,7 @@ Referens: [johanzander/bess-manager](https://github.com/johanzander/bess-manager
 
 ```bash
 pip install pytest-homeassistant-custom-component   # testat med 0.13.316 / HA 2026.2.3
-python3 -m pytest -q tests    # körs från repots rot, 52 tester; `test_switches_and_tomorrow_saving` beror på klockslaget och kan fallera även på main
+python3 -m pytest -q tests    # körs från repots rot, 53 tester; `test_switches_and_tomorrow_saving` beror på klockslaget och kan fallera även på main
 ```
 
 - `tests/conftest.py` begär `recorder_mock` före `enable_custom_integrations`, och `pytest.ini` sätter `asyncio_mode = auto`.
