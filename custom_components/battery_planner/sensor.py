@@ -75,6 +75,8 @@ class PlanSensor(_Base):
             "beraknad_besparing_idag": self.data.get("saving_today_fc"),
             "beraknad_besparing_imorgon": self.data.get("saving_tomorrow_fc"),
             "salj_nu": self.data.get("sell_now", False),
+            "riktig_laddniva": self.data.get("real_soc_pct"),
+            "riktig_besparing_idag": self.data.get("real_saving_today"),
             "korrigering": self.data.get("correction"),
             "lage": "skugga",
             "uppvarmning": self.data.get("heating", {}),

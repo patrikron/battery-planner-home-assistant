@@ -123,6 +123,12 @@ I backtest mot verklig data sjönk prognosfelet från 64 % till cirka 25 % när 
 
 Exempel: varmvattenplanerarens statussensor, en energisensor på beredaren, bilens laddnivå och målnivå, en binärsensor för om bilen är inkopplad och laddboxens energisensor.
 
+## När ett riktigt batteri finns (valfritt)
+
+Ett riktigt batteri gör att elmätaren visar mindre köpt el än huset använde. Fyll i batteriets laddade och urladdade energi (kWh, ackumulerande) under Konfigurera, så räknar planeraren tillbaka dem timme för timme. Prognos och skuggsimulering bygger då på huset utan batteri, precis som före installationen. Laddning tas från solöverskottet först och resten från nätet, och urladdning räknas som försäljning så långt timmen hade export, resten gick till huset.
+
+Med fälten ifyllda bokförs också vad det riktiga batteriet sparade varje timme (köpt el mot huset utan batteri), och kortet visar riktig laddnivå och "sparat" under "I batteriet". Skuggläget styr fortfarande ingenting.
+
 ## Kända begränsningar
 
 - Utan solsensor prognostiseras solöverskottet från senaste veckans export.

@@ -2,13 +2,15 @@
 
 DOMAIN = "battery_planner"
 NAME = "Batteriplanerare"
-VERSION = "0.8.2"
+VERSION = "0.9.0"
 
 CONF_PRICE_ENTITY = "price_entity"
 CONF_SELL_ENTITY = "sell_entity"
 CONF_IMPORT_ENTITY = "grid_import_entity"
 CONF_EXPORT_ENTITY = "grid_export_entity"
 CONF_SOC_ENTITY = "soc_entity"
+CONF_BATT_IN_ENTITY = "battery_energy_in_entity"
+CONF_BATT_OUT_ENTITY = "battery_energy_out_entity"
 CONF_CAPACITY = "capacity_kwh"
 CONF_MIN_SOC = "min_soc_pct"
 CONF_MAX_CHARGE = "max_charge_kw"

@@ -18,7 +18,7 @@ from .const import (
     CONF_SELL_ENTITY, CONF_WEAR_COST, DEFAULTS, DOMAIN, NAME, CONF_PV_ENTITY, CONF_USE_SOLAR_FORECAST,
     CONF_MAX_SOC, CONF_BATTERY_PRICE, CONF_LIFETIME_MWH, CONF_SELL_MARGIN, CONF_SELL_BUFFER,
     CONF_SPARE_HEAT_KW, CONF_SPARE_BUFFER,
-    CONF_PHASE_ENTITIES, CONF_PHASE_MARGIN,
+    CONF_PHASE_ENTITIES, CONF_PHASE_MARGIN, CONF_SOC_ENTITY, CONF_BATT_IN_ENTITY, CONF_BATT_OUT_ENTITY,
 )
 
 
@@ -36,6 +36,9 @@ def _schema(d: dict[str, Any]) -> vol.Schema:
         vol.Required(CONF_IMPORT_ENTITY, default=d.get(CONF_IMPORT_ENTITY, vol.UNDEFINED)): sensor,
         vol.Required(CONF_EXPORT_ENTITY, default=d.get(CONF_EXPORT_ENTITY, vol.UNDEFINED)): sensor,
         vol.Optional(CONF_PV_ENTITY, default=d.get(CONF_PV_ENTITY, vol.UNDEFINED)): sensor,
+        vol.Optional(CONF_SOC_ENTITY, default=d.get(CONF_SOC_ENTITY, vol.UNDEFINED)): sensor,
+        vol.Optional(CONF_BATT_IN_ENTITY, default=d.get(CONF_BATT_IN_ENTITY, vol.UNDEFINED)): sensor,
+        vol.Optional(CONF_BATT_OUT_ENTITY, default=d.get(CONF_BATT_OUT_ENTITY, vol.UNDEFINED)): sensor,
         vol.Required(CONF_USE_SOLAR_FORECAST, default=g(CONF_USE_SOLAR_FORECAST)): selector.BooleanSelector(),
         vol.Required(CONF_CAPACITY, default=g(CONF_CAPACITY)): _num(1, 100, 0.01, "kWh"),
         vol.Required(CONF_MIN_SOC, default=g(CONF_MIN_SOC)): _num(0, 50, 1, "%"),
