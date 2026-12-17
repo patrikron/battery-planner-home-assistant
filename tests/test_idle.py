@@ -1,4 +1,8 @@
-"""The battery system's own consumption is a cost every hour, whatever the battery does."""
+"""The battery system's own consumption is a cost every hour it is awake.
+
+Awake = charging, discharging or holding above the reserve. Empty at the reserve in Load
+first the inverter goes to sleep and draws nothing.
+"""
 
 from datetime import timedelta
 
@@ -8,7 +12,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 from custom_components.battery_planner.const import DOMAIN
 from custom_components.battery_planner.coordinator import BatteryPlannerCoordinator
 from custom_components.battery_planner.optimizer import (
-    BatteryParams, HourPlan, expected_saving, idle_cost, optimize, sell_hour,
+    BatteryParams, HourPlan, awake, expected_saving, hour_idle, idle_cost, optimize, sell_hour,
 )
 
 PRICE = [1.0, 1.0, 3.0, 3.0, 1.5, 2.0]
@@ -22,13 +26,54 @@ def _bp(idle_kw=0.0):
     return BatteryParams(capacity_kwh=10, min_soc=0.1, wear_cost=0.1, idle_kw=idle_kw)
 
 
-def test_idle_costs_every_hour_but_moves_nothing():
+def _idle_paid(plan, bp, price):
+    return sum(hour_idle(price[h.index], bp, h.soc_start, h.soc_end) for h in plan.hours)
+
+
+def test_awake_only_when_active_or_above_reserve():
+    bp = _bp(0.16)
+    assert not awake(1.0, 1.0, bp)            # empty at the reserve: asleep
+    assert awake(1.0, 2.0, bp) and awake(2.0, 1.0, bp) and awake(3.0, 3.0, bp)
+    assert hour_idle(2.0, bp, 1.0, 1.0) == 0.0
+    assert abs(hour_idle(2.0, bp, 3.0, 3.0) - 0.32) < 1e-9
+
+
+def test_idle_is_part_of_the_plan_cost():
     base = optimize(PRICE, SELL, LOAD, ZERO, ROOM, 1.0, _bp())
-    idle = optimize(PRICE, SELL, LOAD, ZERO, ROOM, 1.0, _bp(0.3))
-    assert [(h.soc_start, h.soc_end) for h in idle.hours] == [(h.soc_start, h.soc_end) for h in base.hours]
-    assert abs(idle.total_cost - base.total_cost - 0.3 * sum(PRICE)) < 1e-9
+    bp = _bp(0.1)
+    idle = optimize(PRICE, SELL, LOAD, ZERO, ROOM, 1.0, bp)
+    paid = _idle_paid(idle, bp, PRICE)
+    assert 0 < paid < 0.1 * sum(PRICE)        # not every hour: the battery sleeps when empty
     assert abs(idle.total_cost_without - base.total_cost_without) < 1e-9
-    assert abs(base.saving - idle.saving - 0.3 * sum(PRICE)) < 1e-9
+    assert idle.saving <= base.saving + 1e-9
+
+
+def test_asleep_at_reserve_costs_nothing():
+    flat = [1.0] * 6
+    r = optimize(flat, SELL, LOAD, ZERO, ROOM, 1.0, _bp(0.3))
+    assert all(h.soc_end == 1.0 for h in r.hours)
+    assert abs(r.total_cost - r.total_cost_without) < 1e-9
+
+
+def test_small_spread_does_not_pay_for_waking_up():
+    price = [1.0, 1.0, 1.0, 1.0, 1.6, 1.6]
+    with_small = optimize(price, SELL, LOAD, ZERO, ROOM, 1.0, _bp(0.16))
+    assert any(h.grid_charge > 0 for h in with_small.hours)
+    # charging just in time, not early, so the battery is not kept awake while it waits
+    assert all(h.soc_end == 1.0 for h in with_small.hours[:3])
+    with_big = optimize(price, SELL, LOAD, ZERO, ROOM, 1.0, _bp(0.4))
+    assert all(h.grid_charge == 0 and h.soc_end == 1.0 for h in with_big.hours)
+
+
+def test_discharges_in_a_block_and_then_sleeps():
+    price = [2.0, 1.2, 2.0, 1.2, 2.0, 1.2, 2.0, 2.0]
+    n = len(price)
+    args = (price, [0.3] * n, [0.5] * n, [0.0] * n, [11.0] * n, 3.0)
+    spread = optimize(*args, _bp(), terminal_value=0.5)
+    block = optimize(*args, _bp(0.16), terminal_value=0.5)
+    first_empty = lambda r: next(k for k, h in enumerate(r.hours) if h.soc_end <= 1.0 + 1e-9)
+    assert first_empty(block) < first_empty(spread)
+    assert all(h.soc_end <= 1.0 + 1e-9 for h in block.hours[first_empty(block):])
 
 
 def test_sell_hour_and_expected_saving_take_off_idle():
@@ -39,6 +84,11 @@ def test_sell_hour_and_expected_saving_take_off_idle():
     args = (hours, 5.0, 0.0, 0.0, [2.0, 3.0], [0.0, 0.0], [1.0, 1.0], [0.0, 0.0], [11.0, 11.0])
     assert abs(expected_saving(*args, _bp()) - expected_saving(*args, _bp(0.2)) - 0.2 * 5.0) < 1e-9
     assert idle_cost(2.0, _bp(0.3), 0.5) == 0.3 * 0.5 * 2.0
+    # empty at the reserve the whole time: nothing to pay
+    low = [HourPlan(0, 1.0, 1.0), HourPlan(1, 1.0, 1.0)]
+    low_args = (low, 1.0, 0.0, 0.0, [2.0, 3.0], [0.0, 0.0], [1.0, 1.0], [0.0, 0.0], [11.0, 11.0])
+    assert abs(expected_saving(*low_args, _bp(0.2))) < 1e-9
+    assert sell_hour(1.0, 3.0, 1.0, 1.0, 0.0, _bp(0.5)).cost == sell_hour(1.0, 3.0, 1.0, 1.0, 0.0, _bp()).cost
 
 
 async def test_booked_hour_pays_for_idle(hass):
@@ -63,3 +113,10 @@ async def test_booked_hour_pays_for_idle(hass):
     assert abs(c.state["savings"][day] + 0.5) < 1e-9          # 0.25 kWh at 2 kr, nothing else happened
     assert abs(c.state["days"][day]["idle"] - 0.5) < 1e-9
     assert c.state["soc"] == 5.0
+    # The next hour starts at the reserve and nothing happens: the battery sleeps
+    c.state["soc"] = bp.lo
+    c.state["last_hour"] = (t - timedelta(hours=1)).isoformat()
+    before = c.state["savings"][day]
+    c._book_finished_hours({t: {"imp": 1.0, "exp": 0.0, "heat": 0.0, "pv": None}}, {t: 2.0}, {t: 0.5}, bp)
+    assert abs(c.state["savings"][day] - before) < 1e-9
+    assert abs(c.state["days"][day]["idle"] - 0.5) < 1e-9

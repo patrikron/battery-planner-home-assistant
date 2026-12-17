@@ -40,7 +40,7 @@ from .forecast import (
     hours_since_fire, learn_fire_factors, typical_fire_hours, update_correction,
 )
 from .optimizer import (
-    BatteryParams, HourPlan, PlanResult, apply_hour, expected_saving, idle_cost, optimize, sell_hour, spare_energy,
+    BatteryParams, HourPlan, PlanResult, apply_hour, expected_saving, hour_idle, optimize, sell_hour, spare_energy,
     stock_step, without_battery,
 )
 from .phase_guard import PhaseGuard, imbalance_factors, kw_to_phase_a, phase_a_to_kw, room_kwh
@@ -786,8 +786,8 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 stock["kwh"], stock["value"], soc - bp.lo, cost_with - cost_without
             )
             cost_with -= d_value
-            # The battery's own consumption, drawn every hour whatever it does
-            idle = idle_cost(prices[t], bp)
+            # The battery's own consumption, drawn every hour it is awake (asleep at the reserve)
+            idle = hour_idle(prices[t], bp, soc_before, soc)
             cost_with += idle
             # What the battery actually did this hour, split the same way as apply_hour()
             drawn = max(0.0, soc - soc_before) / bp.eff_charge
