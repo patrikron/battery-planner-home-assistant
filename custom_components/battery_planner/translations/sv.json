@@ -45,7 +45,12 @@
           "spare_buffer_pct": "Buffert för förbrukningen vid batteriöverskott (%)",
           "lifetime_mwh": "Garanterad genomströmning totalt (valfritt)",
           "phase_current_entities": "Strömsensorer per fas (alla tre, valfritt)",
-          "phase_margin_a": "Marginal under säkringen per fas"
+          "phase_margin_a": "Marginal under säkringen per fas",
+          "control_mode": "Styrläge (skriver till växelriktaren)",
+          "inverter_prefix": "Växelriktarens entitetsprefix (utan domän)",
+          "control_slot": "Tidsslot som planeraren äger (1–4)",
+          "charge_full_kw": "Laddeffekt vid 100 % laddtakt (0 = max laddeffekt)",
+          "battery_power_entity": "Riktiga batteriets effekt (W, positiv vid laddning, valfri)"
         }
       }
     },
@@ -98,7 +103,12 @@
           "spare_buffer_pct": "Buffert för förbrukningen vid batteriöverskott (%)",
           "lifetime_mwh": "Garanterad genomströmning totalt (valfritt)",
           "phase_current_entities": "Strömsensorer per fas (alla tre, valfritt)",
-          "phase_margin_a": "Marginal under säkringen per fas"
+          "phase_margin_a": "Marginal under säkringen per fas",
+          "control_mode": "Styrläge (skriver till växelriktaren)",
+          "inverter_prefix": "Växelriktarens entitetsprefix (utan domän)",
+          "control_slot": "Tidsslot som planeraren äger (1–4)",
+          "charge_full_kw": "Laddeffekt vid 100 % laddtakt (0 = max laddeffekt)",
+          "battery_power_entity": "Riktiga batteriets effekt (W, positiv vid laddning, valfri)"
         }
       }
     },

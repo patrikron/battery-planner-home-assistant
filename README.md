@@ -129,12 +129,44 @@ Ett riktigt batteri gör att elmätaren visar mindre köpt el än huset använde
 
 Med fälten ifyllda bokförs också vad det riktiga batteriet sparade varje timme (köpt el mot huset utan batteri), och kortet visar riktig laddnivå och "sparat" under "I batteriet". Skuggläget styr fortfarande ingenting.
 
+## Styrläge för Growatt (valfritt, av som standard)
+
+Från 0.10 kan planeraren styra en Growatt-växelriktare (MID/MOD med batteri) genom tidsslottarnas entiteter, till exempel från Solar Assistant eller en Modbus-integration. Välj under Konfigurera:
+
+| Fält | Betydelse |
+|---|---|
+| Styrläge | **Av** (standard): skuggläge, skriver ingenting. **Styr bara nätladdningen**: bara timmar där planen laddar från nätet. **Styr hela dygnet**: laddar, sparar och säljer. |
+| Växelriktarens entitetsprefix | Det som står mellan domänen och `work_mode_slot_1_start`, t.ex. `growatt_tl_x_xh_tl3_xh`. |
+| Tidsslot som planeraren äger | Den slot (1–4) som planeraren skriver i. Dina andra slottar lämnas i fred i läget "bara nätladdningen" och stängs av i läget "hela dygnet". |
+| Laddeffekt vid 100 % | Vilken effekt 100 % laddtakt motsvarar (0 = max laddeffekt). Används för att räkna om planens kW till procent. |
+| Riktiga batteriets effekt | Valfri. Säkringsskyddet drar då av batteriets egen laddning från fasströmmen. |
+
+Varje timme översätts planen till ett läge:
+
+| Planen | Växelriktaren |
+|---|---|
+| Laddar från nätet (minst 0,3 kWh) | Battery first, nätladdning Enabled, laddtakt och stoppnivå = planens laddnivå vid timmens slut |
+| Sparar batteriet (hus köper el, batteriet står still) | Grid first med urladdning 0 % (bara "hela dygnet") |
+| Säljer | Grid first med urladdning > 0 % (bara "hela dygnet") |
+| Allt annat | Planerarens slot av = Load first, nätladdning Disabled |
+
+- Sloten sätts från nuvarande timme till slutet av blocket med samma läge, aldrig över midnatt (sluttid `23:59`). Om Home Assistant eller planeraren stannar slutar sloten av sig själv och växelriktaren går tillbaka till Load first.
+- Bara värden som skiljer sig från växelriktarens nuvarande läge skrivs. Planen räknas om var 15:e minut och strax efter varje heltimme.
+- Nätladdning, laddtakt och stoppnivåer är gemensamma för alla slottar i Growatt. Planeraren äger dem när styrläget är på.
+- En stoppnivå för Grid first som ligger över batteriets laddnivå får växelriktaren att ladda från nätet. Planeraren höjer därför aldrig de nivåerna, den sänker dem bara till reserven.
+- Saknas planen i mer än 3 timmar går den till Load first. Saknas en entitet skrivs ingenting, och felet visas.
+- I styrläget planeras från den riktiga laddnivån (om fältet är ifyllt). Bokföringen följer fortfarande det virtuella batteriet.
+- Säkringsskyddet sänker laddtakten när en fas går över målet.
+- När du stänger av styrläget stänger planeraren av sin egen slot och nätladdningen en gång, om den själv har slagit på dem.
+
+`sensor.batteriplanerare_vaxelriktarlage` visar vad planeraren vill att växelriktaren gör just nu, även i skuggläget, så att du kan jämföra innan du slår på styrningen. Attributen visar sloten, fel, andra aktiva slottar och de senaste skrivningarna.
+
 ## Kända begränsningar
 
 - Utan solsensor prognostiseras solöverskottet från senaste veckans export.
 - Bilplanen styr inte go-e-laddaren. Vill du följa den kan du låta en egen automation använda `binary_sensor.batteriplanerare_elbil_ska_ladda_nu`.
 - Säkringen räknas som totalt 16 A × 3 faser (fasbalansering antas, som i Solinteg).
-- Ingen styrning av växelriktaren – den kommer i en senare version (SolaX Modbus, EMS BattCtrl).
+- Styrläget är bara skrivet för Growatts tidsslottar och är inte långtidstestat.
 
 ## Lovelace-kort
 

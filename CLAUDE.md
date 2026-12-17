@@ -4,10 +4,10 @@ Läs hela filen innan du ändrar något. Repot är publikt: skriv bara teknisk i
 
 ## Komponenten
 
-En egen custom integration, `battery_planner` ("Batteriplanerare"). Version i koden: **0.9.0**.
+En egen custom integration, `battery_planner` ("Batteriplanerare"). Version i koden: **0.10.0**.
 
 - **Skuggläge:** planerar och simulerar ett virtuellt batteri, men styr ingenting. Skuggläget får aldrig ändra något i Home Assistant.
-- Styrning ska vara ett eget läge, avstängt som standard.
+- **Styrläge** (`control.py`, 0.10.0): eget val `control_mode` = `av` (standard), `natladdning` eller `hela_dygnet`. Bara då skrivs något till växelriktaren. Undantag: med `state["control"]["owned"]` stänger skuggläget en gång av planerarens egen slot och nätladdningen.
 
 ### Filer (`custom_components/battery_planner/`)
 
@@ -19,6 +19,7 @@ En egen custom integration, `battery_planner` ("Batteriplanerare"). Version i ko
 | `coordinator.py` | Uppdateras var 15:e minut och vid minut 1 varje timme. Använder Store för tillståndet.<br>`_history()` läser timstatistik via recorder.<br>`_solar_forecast()` hämtar solprognos via Energipanelens plattformar.<br>Med fälten för riktigt batteri (`battery_energy_in_entity`/`_out_entity`) går historiken genom `without_battery()`; mätarvärdena sparas som `imp_raw`/`exp_raw`, och bokföringen lägger skillnaden i `days[dag]["real"]` (riktig besparing). `soc_entity` (riktig laddnivå) visas bara.<br>`_pv_ratio()` justerar solprognosen med en faktor 0,4–1,6.<br>`_book_finished_hours()` bokför scenarier, cykler och prognos mot utfall. Energin i batteriet räknas till sitt inköpspris (`state["stock"]`); `_migrate_stock()` bokför om sparade timmar vid uppgradering från ≤ 0.7.1.<br>`_health()` och `_summary()`. |
 | `sensor.py` | `PlanSensor` har attributen `plan`, `riktig_laddniva`, `riktig_besparing_idag`, `uppvarmning`, `elbil`, `varmvatten`, `sol`, `scenarier`, `dagar` och `halsa`.<br>Övriga sensorer: laddnivå, kWh, besparing (idag, månad, totalt), prognosfel, elbil, solprognos, laddcykler och batteriöverskott. |
 | `phase_guard.py` | Säkringsskydd per fas. `headroom_kw()` ger laddeffekt som ryms under säkringen minus marginal, utifrån den tyngsta fasen (med en riktig batteriladdning dras dess egen ström av).<br>`imbalance_factors()` lär tyngsta fas / medelfas per timme ur timstatistik. `room_kwh()` används i planeringen och i bokföringen via `coordinator.grid_room()`.<br>`PhaseGuard` är en tillståndsmaskin: sänker gränsen (10 %-steg) efter 45 s över målet och höjer efter 180 s med utrymme. Den räknar sänkningar, begränsade minuter och förlorade kWh per dag. |
+| `control.py` | `hour_mode()` översätter en planrad: nätladdning ≥ 0,3 kWh = Battery first (laddtakt % av "Laddeffekt vid 100 %", stoppnivå = planens laddnivå vid timmens slut), och bara i `hela_dygnet` även sälja = Grid first > 0 % och spara = Grid first 0 %. Annars Load first (planerarens slot av).<br>`plan_command()` sätter sloten från nuvarande timme till slutet av blocket med samma läge, aldrig över midnatt (`23:59`), så att sloten slutar av sig själv.<br>`InverterControl` skriver i ordning och bara det som skiljer sig: sänker Grid first-stoppnivåerna till reserven (höjer aldrig), stänger av andra slottar i `hela_dygnet`, sätter globala värden före sloten och slår på sloten sist. Saknad entitet = inga skrivningar, felet i attributet `styrning`.<br>Koordinatorn planerar från riktig laddnivå i styrläget, kör `_async_control()` efter varje plan, faller tillbaka till Load first när planen är äldre än 3 h och skriver säkringsskyddets laddtakt när gränsen ändras. |
 | `switch.py` | "Tillåt export" skriver `allow_export` i optionerna (laddar om posten). "Sälj nu" säljer från det virtuella batteriet resten av timmen (`state["sell_now"]`), stängs av vid nästa timme och kan säljas även när export är av. Raden i planen får `sell_now: true` så att bokföringen tillåter exporten. Skuggläget rör inte växelriktaren. |
 | `binary_sensor.py` | "Elbil ska ladda nu", "Batteri laddar från nätet nu", "Element får köra på batteriet" (på vid överskott ≥ effekt × 1 h, av under 0,5 h) och "Säkringsskyddet begränsar laddningen". |
 | `config_flow.py` | Ett enda formulär med alla fält, plus ett options flow med samma formulär. |
@@ -50,12 +51,8 @@ MID-XH laddar och levererar med största sannolikhet lika mycket på alla tre fa
 
 ## Att göra
 
-1. **Styrläge (`MODE_CONTROL`)**, avstängt som standard:
-   - Översätt planen till lägen: ladda från nätet = Battery first + nätladdning på, normal drift = Load first, export = Grid first.
-   - Skriv sällan till växelriktaren, och falla tillbaka till Load first om planen saknas.
-   - Läs riktig laddnivå från batteriet i stället för den virtuella.
-   - Testa stegvis när batteriet är installerat: först manuellt, sedan en natt med automatik.
-2. **Säkringsskydd per fas:** finns i skuggläge sedan 0.7.1 (`phase_guard.py`). I styrläget ska `PhaseGuard.limit_pct` skrivas till `battery_first_charge_rate`, bara när den ändras, och batteriets egen effekt skickas in som `battery_kw`.
+1. **Styrläget** finns sedan 0.10.0 men är inte testat mot hårdvara över tid. Testa "bara nätladdningen" några nätter innan "hela dygnet". Lärdomar från Growatt via Solar Assistant: lägesbyte slår igenom på cirka 10 s, nätladdning och stoppnivåer är globala, en Grid first-stoppnivå över laddnivån ger nätladdning, en slot med start > slut går över midnatt, och Grid first 0 % drar cirka 170 W ur batteriet.
+2. **Säkringsskydd per fas:** ska flytta till fasbalanseraren. Tills dess skriver styrläget `PhaseGuard` gräns till laddtakten.
 3. **Batteritemperatur och kvartsupplösning** (bess-manager planerar per 15 minuter).
 4. **Små nätladdningar mitt på dagen:** planen lägger ibland in 0,05–0,2 kWh nätladdning kl. 11–14. Det beror på avrundning till 0,25 kWh-steg och bör städas bort.
 5. **Solprognosen via Energipanelen** är bara testad med en simulerad prognos. Om kortet visar "export senaste veckan" som källa fungerar kopplingen inte.
@@ -66,7 +63,7 @@ Referens: [johanzander/bess-manager](https://github.com/johanzander/bess-manager
 
 ```bash
 pip install pytest-homeassistant-custom-component   # testat med 0.13.316 / HA 2026.2.3
-python3 -m pytest -q tests    # körs från repots rot, 43 tester; `test_switches_and_tomorrow_saving` beror på klockslaget och kan fallera även på main
+python3 -m pytest -q tests    # körs från repots rot, 52 tester; `test_switches_and_tomorrow_saving` beror på klockslaget och kan fallera även på main
 ```
 
 - `tests/conftest.py` begär `recorder_mock` före `enable_custom_integrations`, och `pytest.ini` sätter `asyncio_mode = auto`.

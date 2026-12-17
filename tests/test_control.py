@@ -1,0 +1,195 @@
+from datetime import timedelta
+from unittest.mock import patch
+
+from homeassistant.util import dt as dt_util
+from pytest_homeassistant_custom_component.common import MockConfigEntry, async_mock_service
+
+from custom_components.battery_planner.const import DOMAIN
+from custom_components.battery_planner.control import (
+    BATTERY_FIRST, CONTROL_FULL, CONTROL_GRID_CHARGE, GRID_FIRST, LOAD_FIRST, Command, InverterControl, plan_command,
+)
+
+P = "inv"
+TIMES = [f"{h:02d}:{m:02d}" for h in range(24) for m in (0, 15, 30, 45)] + ["23:59"]
+
+
+def _rows(day, spec):
+    """spec: list of (grid_charge, to_load, to_grid, load, soc_end) per hour from midnight."""
+    base = dt_util.start_of_local_day(day)
+    return [{"start": (base + timedelta(hours=h)).isoformat(), "grid_charge": g, "solar_charge": 0.0,
+             "to_load": tl, "to_grid": tg, "load": ld, "soc_end": s} for h, (g, tl, tg, ld, s) in enumerate(spec)]
+
+
+def _cmd(rows, hour, mode, day=None):
+    day = day or dt_util.now().date()
+    now = dt_util.start_of_local_day(day) + timedelta(hours=hour, minutes=5)
+    return plan_command(rows, now, 30.0, 3.0, 100, mode, 6.0, 10.0)
+
+
+def test_grid_charge_block_rate_and_stop():
+    day = dt_util.now().date()
+    spec = [(0, 0, 0, 1, 3)] * 2 + [(3.0, 0, 0, 1, 6), (3.0, 0, 0, 1, 9), (0.2, 0, 0, 1, 9.2)] + [(0, 1, 0, 1, 8)] * 19
+    rows = _rows(day, spec)
+    c = _cmd(rows, 2, CONTROL_GRID_CHARGE)
+    assert c.priority == BATTERY_FIRST
+    assert (c.start, c.end) == ("02:00", "04:00")   # the 0.2 kWh at 04 is rounding noise
+    assert c.charge_pct == 50                        # 3 kW of 6 kW
+    assert c.stop_pct == 20                          # 6 of 30 kWh
+    c = _cmd(rows, 3, CONTROL_GRID_CHARGE)
+    assert (c.start, c.end, c.stop_pct) == ("03:00", "04:00", 30)
+    assert _cmd(rows, 4, CONTROL_GRID_CHARGE).priority == LOAD_FIRST
+
+
+def test_block_stops_at_midnight_and_missing_plan():
+    day = dt_util.now().date()
+    rows = _rows(day, [(0, 0, 0, 1, 3)] * 22 + [(2.0, 0, 0, 1, 5)] * 2) + \
+        _rows(day + timedelta(days=1), [(2.0, 0, 0, 1, 7)] * 3)
+    c = _cmd(rows, 22, CONTROL_GRID_CHARGE)
+    assert (c.start, c.end) == ("22:00", "23:59")
+    assert _cmd([], 3, CONTROL_GRID_CHARGE).reason == "planen saknas"
+
+
+def test_full_mode_holds_and_sells_grid_charge_mode_does_not():
+    day = dt_util.now().date()
+    spec = [(0, 0, 0, 1.0, 20)] * 2 + [(0, 1, 4, 1, 15)] + [(0, 1, 0, 1, 14)] + [(0, 0, 0, 0, 14)] * 20
+    rows = _rows(day, spec)
+    hold = _cmd(rows, 0, CONTROL_FULL)
+    assert (hold.priority, hold.discharge_pct, hold.end) == (GRID_FIRST, 0, "02:00")
+    sell = _cmd(rows, 2, CONTROL_FULL)
+    assert (sell.priority, sell.discharge_pct) == (GRID_FIRST, 50)
+    assert _cmd(rows, 3, CONTROL_FULL).priority == LOAD_FIRST      # battery covers the house
+    assert _cmd(rows, 5, CONTROL_FULL).priority == LOAD_FIRST      # nothing to do
+    assert _cmd(rows, 0, CONTROL_GRID_CHARGE).priority == LOAD_FIRST
+    assert _cmd(rows, 2, CONTROL_GRID_CHARGE).priority == LOAD_FIRST
+
+
+def _inverter(hass, slot1=("on", "02:00", "06:00", "Battery first"), stop_on_grid="10"):
+    for n in range(1, 5):
+        en, start, end, prio = slot1 if n == 1 else ("off", "00:00", "00:00", "Load first")
+        hass.states.async_set(f"switch.{P}_work_mode_slot_{n}_enabled", en)
+        hass.states.async_set(f"select.{P}_work_mode_slot_{n}_start", start, {"options": TIMES})
+        hass.states.async_set(f"select.{P}_work_mode_slot_{n}_end", end, {"options": TIMES})
+        hass.states.async_set(f"select.{P}_work_mode_slot_{n}_priority", prio,
+                              {"options": ["Load first", "Battery first", "Grid first"]})
+    hass.states.async_set(f"select.{P}_battery_first_grid_charge", "Enabled", {"options": ["Disabled", "Enabled"]})
+    hass.states.async_set(f"number.{P}_battery_first_charge_rate", "30")
+    hass.states.async_set(f"number.{P}_battery_first_stop_charge", "60")
+    hass.states.async_set(f"number.{P}_grid_first_discharge_rate", "0")
+    hass.states.async_set(f"number.{P}_grid_first_stop_discharge", "10")
+    hass.states.async_set(f"number.{P}_grid_first_stop_discharge_on_grid", stop_on_grid)
+
+
+def _services(hass):
+    return {
+        "select": async_mock_service(hass, "select", "select_option"),
+        "number": async_mock_service(hass, "number", "set_value"),
+        "on": async_mock_service(hass, "switch", "turn_on"),
+        "off": async_mock_service(hass, "switch", "turn_off"),
+    }
+
+
+def _calls(svc):
+    out = []
+    for c in svc["select"]:
+        out.append((c.data["entity_id"], c.data["option"]))
+    for c in svc["number"]:
+        out.append((c.data["entity_id"], c.data["value"]))
+    for k in ("on", "off"):
+        for c in svc[k]:
+            out.append((c.data["entity_id"], k))
+    return dict(out)
+
+
+async def test_writes_only_what_differs(hass):
+    _inverter(hass, stop_on_grid="30")
+    svc = _services(hass)
+    store = {}
+    ctl = InverterControl(hass, P, 1, CONTROL_GRID_CHARGE, 10, store)
+    written = await ctl.async_apply(Command(BATTERY_FIRST, "02:00", "05:00", charge_pct=30, stop_pct=40))
+    calls = _calls(svc)
+    assert calls == {
+        f"number.{P}_grid_first_stop_discharge_on_grid": 10,   # lowered to the reserve, never raised
+        f"number.{P}_battery_first_stop_charge": 40,
+        f"select.{P}_work_mode_slot_1_end": "05:00",
+    }
+    assert len(written) == 3 and store["owned"] is True and ctl.error is None
+
+
+async def test_load_first_turns_slot_off_and_grid_charge_off(hass):
+    _inverter(hass)
+    hass.states.async_set(f"switch.{P}_work_mode_slot_2_enabled", "on")
+    svc = _services(hass)
+    ctl = InverterControl(hass, P, 1, CONTROL_GRID_CHARGE, 10, {})
+    await ctl.async_apply(Command(reason="vanlig drift"))
+    calls = _calls(svc)
+    assert calls == {f"switch.{P}_work_mode_slot_1_enabled": "off",
+                     f"select.{P}_battery_first_grid_charge": "Disabled"}
+    assert ctl.info()["andra_aktiva_slottar"] == [2]   # left alone in this mode
+
+    # The whole day takes over: other slots off
+    svc = _services(hass)
+    ctl = InverterControl(hass, P, 1, CONTROL_FULL, 10, {})
+    await ctl.async_apply(Command(GRID_FIRST, "15:00", "17:00", discharge_pct=0))
+    calls = _calls(svc)
+    assert calls[f"switch.{P}_work_mode_slot_2_enabled"] == "off"
+    assert calls[f"select.{P}_work_mode_slot_1_priority"] == "Grid first"
+    assert calls[f"select.{P}_battery_first_grid_charge"] == "Disabled"
+
+
+async def test_missing_entity_stops_without_writing(hass):
+    svc = _services(hass)
+    ctl = InverterControl(hass, P, 1, CONTROL_GRID_CHARGE, 10, {})
+    assert await ctl.async_apply(Command(BATTERY_FIRST, "02:00", "05:00", charge_pct=30, stop_pct=40)) == []
+    assert "saknas" in ctl.error and _calls(svc) == {}
+
+
+def _raw(day_offset, values):
+    base = dt_util.start_of_local_day() + timedelta(days=day_offset)
+    return [{"start": (base + timedelta(hours=h)).isoformat(),
+             "end": (base + timedelta(hours=h + 1)).isoformat(), "value": v} for h, v in enumerate(values)]
+
+
+async def _setup(hass, mode, owned=False):
+    prices = [1.0] * 24          # flat: nothing worth doing, so the plan wants Load first
+    hass.states.async_set("sensor.price", "1.0", {"raw_today": _raw(0, prices), "raw_tomorrow": _raw(1, prices)})
+    now_h = dt_util.now().replace(minute=0, second=0, microsecond=0)
+    hist = {now_h - timedelta(hours=i): {"imp": 1.0, "exp": 0.0, "heat": 0.0, "out": None, "fire": None}
+            for i in range(1, 24 * 28)}
+    entry = MockConfigEntry(domain=DOMAIN, data={
+        "price_entity": "sensor.price", "grid_import_entity": "sensor.imp", "grid_export_entity": "sensor.exp",
+        "capacity_kwh": 30, "min_soc_pct": 10, "max_charge_kw": 5, "max_discharge_kw": 5,
+        "roundtrip_efficiency_pct": 90, "main_fuse_a": 16, "wear_cost": 0.0, "allow_export": False,
+        "control_mode": mode, "inverter_prefix": P, "control_slot": 1,
+    })
+    entry.add_to_hass(hass)
+    _inverter(hass)
+    svc = _services(hass)
+    store = {"control": {"owned": owned, "log": []}} if owned else None
+    with patch("custom_components.battery_planner.coordinator.BatteryPlannerCoordinator._history", return_value=hist), \
+            patch("homeassistant.helpers.storage.Store.async_load", return_value=store):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+    return entry, svc
+
+
+async def test_shadow_mode_writes_nothing_but_shows_the_command(hass):
+    _entry, svc = await _setup(hass, "av")
+    assert _calls(svc) == {}
+    st = hass.states.get("sensor.batteriplanerare_vaxelriktarlage")
+    assert st.state == LOAD_FIRST and st.attributes["skriver"] is False
+
+
+async def test_shadow_mode_hands_back_its_own_slot(hass):
+    _entry, svc = await _setup(hass, "av", owned=True)
+    assert _calls(svc) == {f"switch.{P}_work_mode_slot_1_enabled": "off",
+                           f"select.{P}_battery_first_grid_charge": "Disabled"}
+
+
+async def test_control_mode_falls_back_to_load_first(hass):
+    entry, svc = await _setup(hass, CONTROL_GRID_CHARGE)
+    calls = _calls(svc)
+    assert calls[f"switch.{P}_work_mode_slot_1_enabled"] == "off"
+    assert calls[f"select.{P}_battery_first_grid_charge"] == "Disabled"
+    plan = hass.states.get("sensor.batteriplanerare_plan")
+    assert plan.attributes["lage"] == "styr"
+    assert plan.attributes["styrning"]["lage"] == CONTROL_GRID_CHARGE

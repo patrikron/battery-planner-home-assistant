@@ -19,12 +19,21 @@ from .const import (
     CONF_MAX_SOC, CONF_BATTERY_PRICE, CONF_LIFETIME_MWH, CONF_SELL_MARGIN, CONF_SELL_BUFFER,
     CONF_SPARE_HEAT_KW, CONF_SPARE_BUFFER,
     CONF_PHASE_ENTITIES, CONF_PHASE_MARGIN, CONF_SOC_ENTITY, CONF_BATT_IN_ENTITY, CONF_BATT_OUT_ENTITY,
+    CONF_CONTROL_MODE, CONF_CONTROL_SLOT, CONF_INVERTER_PREFIX, CONF_CHARGE_FULL_KW, CONF_BATT_POWER_ENTITY,
 )
+from .control import CONTROL_FULL, CONTROL_GRID_CHARGE, CONTROL_OFF
+
+CONTROL_LABELS = [
+    selector.SelectOptionDict(value=CONTROL_OFF, label="Av (skuggläge, skriver ingenting)"),
+    selector.SelectOptionDict(value=CONTROL_GRID_CHARGE, label="Styr bara nätladdningen"),
+    selector.SelectOptionDict(value=CONTROL_FULL, label="Styr hela dygnet (ladda, spara, sälja)"),
+]
 
 
 def _num(lo, hi, step, unit=None):
+    unit_kw = {"unit_of_measurement": unit} if unit else {}
     return selector.NumberSelector(selector.NumberSelectorConfig(
-        min=lo, max=hi, step=step, unit_of_measurement=unit, mode=selector.NumberSelectorMode.BOX))
+        min=lo, max=hi, step=step, mode=selector.NumberSelectorMode.BOX, **unit_kw))
 
 
 def _schema(d: dict[str, Any]) -> vol.Schema:
@@ -77,6 +86,12 @@ def _schema(d: dict[str, Any]) -> vol.Schema:
         vol.Required(CONF_CAR_READY_BY, default=g(CONF_CAR_READY_BY)): selector.TimeSelector(),
         vol.Required(CONF_SPARE_HEAT_KW, default=g(CONF_SPARE_HEAT_KW)): _num(0, 20, 0.1, "kW"),
         vol.Required(CONF_SPARE_BUFFER, default=g(CONF_SPARE_BUFFER)): _num(0, 100, 1, "%"),
+        vol.Required(CONF_CONTROL_MODE, default=g(CONF_CONTROL_MODE)): selector.SelectSelector(
+            selector.SelectSelectorConfig(options=CONTROL_LABELS, mode=selector.SelectSelectorMode.LIST)),
+        vol.Required(CONF_INVERTER_PREFIX, default=g(CONF_INVERTER_PREFIX)): selector.TextSelector(),
+        vol.Required(CONF_CONTROL_SLOT, default=g(CONF_CONTROL_SLOT)): _num(1, 4, 1),
+        vol.Required(CONF_CHARGE_FULL_KW, default=g(CONF_CHARGE_FULL_KW)): _num(0, 30, 0.1, "kW"),
+        vol.Optional(CONF_BATT_POWER_ENTITY, default=d.get(CONF_BATT_POWER_ENTITY, vol.UNDEFINED)): sensor,
     }
     return vol.Schema(fields)
 

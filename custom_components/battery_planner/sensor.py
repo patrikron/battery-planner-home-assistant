@@ -26,7 +26,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         SavingSensor(c, "saving_month", "Besparing denna månad"),
         SavingSensor(c, "saving_total", "Besparing totalt", total=True),
         ForecastErrorSensor(c), CarPlanSensor(c), SolarForecastSensor(c), CyclesSensor(c), SpareSensor(c),
-        FuseRoomSensor(c), ChargeLimitSensor(c),
+        FuseRoomSensor(c), ChargeLimitSensor(c), InverterModeSensor(c),
     ])
 
 
@@ -78,7 +78,8 @@ class PlanSensor(_Base):
             "riktig_laddniva": self.data.get("real_soc_pct"),
             "riktig_besparing_idag": self.data.get("real_saving_today"),
             "korrigering": self.data.get("correction"),
-            "lage": "skugga",
+            "lage": "styr" if self.coordinator.controlling else "skugga",
+            "styrning": self.data.get("control", {}),
             "uppvarmning": self.data.get("heating", {}),
             "elbil": self.data.get("car", {}),
             "varmvatten": self.data.get("vvb", {}),
@@ -268,3 +269,21 @@ class ChargeLimitSensor(_Base):
     def extra_state_attributes(self):
         g = self.data.get("guard") or {}
         return {k: g.get(k) for k in ("laddgrans_kw", "planerad_laddning_kw", "begransar", "idag", "dagar", "andringar", "lage")}
+
+
+class InverterModeSensor(_Base):
+    """What the control mode wants from the inverter right now (also shown in shadow mode)."""
+
+    _attr_icon = "mdi:solar-power-variant"
+
+    def __init__(self, c):
+        super().__init__(c, "inverter_mode", "Växelriktarläge")
+
+    @property
+    def native_value(self):
+        cmd = (self.data.get("control") or {}).get("nu") or {}
+        return cmd.get("priority")
+
+    @property
+    def extra_state_attributes(self):
+        return self.data.get("control", {})

@@ -28,7 +28,9 @@ from .const import (
     HIGH_SOC, HOLD_COST, CONF_SPARE_HEAT_KW, CONF_SPARE_BUFFER, SPARE_OFF_HOURS,
     CONF_SOC_ENTITY, CONF_BATT_IN_ENTITY, CONF_BATT_OUT_ENTITY,
     CONF_PHASE_ENTITIES, CONF_PHASE_MARGIN, GUARD_HOLD_S, GUARD_RECOVER_S, GUARD_STEP_PCT,
+    CONF_CONTROL_MODE, CONF_CONTROL_SLOT, CONF_INVERTER_PREFIX, CONF_CHARGE_FULL_KW, CONF_BATT_POWER_ENTITY,
 )
+from .control import BATTERY_FIRST, CONTROL_MODES, CONTROL_OFF, Command, InverterControl, plan_command
 from .loads import car_need_kwh, next_ready_by, schedule_car, spans, vvb_schedule
 from .forecast import (
     DEFAULT_FIRE_FACTORS, build_profile, fit_heating, forecast, heating_forecast, heating_model,
@@ -92,6 +94,8 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._imbalance: dict[int, float] = {}
         self._guard_pushed: datetime | None = None
         self.guard: PhaseGuard | None = None
+        self.control: InverterControl | None = None
+        self._command: Command | None = None
         if len(self._phase_ids) == 3:
             self.guard = PhaseGuard(float(self._opt(CONF_FUSE_A)), self._phase_margin, float(self._opt(CONF_MAX_CHARGE)),
                                     GUARD_STEP_PCT, GUARD_HOLD_S, GUARD_RECOVER_S)
@@ -120,6 +124,26 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             export_limit_kwh=self.fuse_kwh,
             step_kwh=STEP_KWH,
         )
+
+    @property
+    def control_mode(self) -> str:
+        mode = self._opt(CONF_CONTROL_MODE) or CONTROL_OFF
+        return mode if mode in CONTROL_MODES else CONTROL_OFF
+
+    @property
+    def controlling(self) -> bool:
+        return self.control_mode != CONTROL_OFF
+
+    @property
+    def charge_full_kw(self) -> float:
+        """Charge power at a charge rate of 100 % (0 in the form = max charge power)."""
+        return float(self._opt(CONF_CHARGE_FULL_KW) or 0) or float(self._opt(CONF_MAX_CHARGE))
+
+    def real_soc_kwh(self) -> float | None:
+        pct = self._float_state(self._opt(CONF_SOC_ENTITY)) if self._opt(CONF_SOC_ENTITY) else None
+        if pct is None:
+            return None
+        return max(0.0, min(1.0, pct / 100)) * self.params.capacity_kwh
 
     @property
     def fuse_kwh(self) -> float:
@@ -160,6 +184,11 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.state.setdefault("sell_now", None)       # {"hour": iso, "share": part of the hour left} while "Sälj nu" is on
         if "stock" not in self.state:
             self._migrate_stock()
+        self.state.setdefault("control", {})          # {"owned": bool, "log": [...]} for the inverter control
+        self.control = InverterControl(
+            self.hass, str(self._opt(CONF_INVERTER_PREFIX) or ""), int(self._opt(CONF_CONTROL_SLOT) or 1),
+            self.control_mode, int(round(float(self._opt(CONF_MIN_SOC)))), self.state["control"],
+        )
 
     def _migrate_stock(self) -> None:
         """Value the energy in the battery when upgrading from a version that did not.
@@ -235,7 +264,10 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if currents is None or self.guard is None:
             return
         now = dt_util.now()
-        changed = self.guard.update(now, currents, self._planned_grid_kw(now))
+        batt_w = self._float_state(self._opt(CONF_BATT_POWER_ENTITY)) if self._opt(CONF_BATT_POWER_ENTITY) else None
+        changed = self.guard.update(now, currents, self._planned_grid_kw(now), max(0.0, (batt_w or 0.0) / 1000))
+        if changed and self.controlling and self._command is not None and self._command.priority == BATTERY_FIRST:
+            self.hass.async_create_task(self.control.async_set_rate(self._charge_pct(self._command)))
         info = self.guard.info()
         days = self.state.setdefault("guard_days", {})
         days[now.date().isoformat()] = info["idag"]
@@ -256,8 +288,49 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         days = self.state.get("guard_days", {})
         info["dagar"] = {k: days[k] for k in sorted(days)[-14:]}
         info["obalans"] = {str(h): f for h, f in sorted(self._imbalance.items())}
-        info["lage"] = "skugga"
+        info["lage"] = "styr" if self.controlling else "skugga"
         return info
+
+    # ---------- control mode ----------
+    def _charge_pct(self, cmd: Command) -> int:
+        """The plan's charge rate, lowered by the fuse guard when it limits."""
+        pct = int(cmd.charge_pct or 0)
+        if self.guard is not None:
+            kw = min(cmd.charge_kw, self.guard.limit_kw)
+            pct = min(pct, max(1, int(100 * kw / max(0.1, self.charge_full_kw))))
+        return pct
+
+    def _make_command(self, plan_ok: bool) -> Command:
+        bp = self.params
+        if not plan_ok:
+            return Command(reason="planen saknas")
+        return plan_command(
+            self.state.get("plan") or [], dt_util.now(), bp.capacity_kwh, bp.lo, 100 * bp.max_soc,
+            self.control_mode if self.controlling else "hela_dygnet", self.charge_full_kw, bp.max_discharge_kw,
+        )
+
+    async def _async_control(self, plan_ok: bool = True) -> None:
+        """Compute what the inverter should do. In control mode also write it."""
+        cmd = self._make_command(plan_ok)
+        self._command = cmd
+        if self.control is None:
+            return
+        if not self.controlling:
+            # Shadow mode writes nothing, except handing back a slot this planner set itself
+            if self.control.store.get("owned"):
+                await self.control.async_release()
+            return
+        if cmd.priority == BATTERY_FIRST:
+            cmd = replace(cmd, charge_pct=self._charge_pct(cmd))  # self._command keeps the plan's rate
+        await self.control.async_apply(cmd)
+
+    def _control_summary(self) -> dict[str, Any]:
+        cmd = self._command
+        out = {"lage": self.control_mode, "skriver": self.controlling,
+               "nu": cmd.as_dict() if cmd else None}
+        if self.control is not None:
+            out.update(self.control.info())
+        return out
 
     # ---------- "Sälj nu" ----------
     @property
@@ -277,7 +350,12 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         await self.async_refresh()
 
     async def _on_new_hour(self, _now) -> None:
-        await self.async_request_refresh()
+        await self.async_refresh()
+        if not self.last_update_success:
+            # No new plan: keep the plan only while it is fresh, otherwise fall back to Load first
+            t = _parse_time(self.state.get("plan_time"))
+            fresh = t is not None and dt_util.now() - t < timedelta(hours=3)
+            await self._async_control(plan_ok=fresh)
 
     # ---------- history ----------
     async def _history(self) -> dict[datetime, dict[str, float | None]]:
@@ -546,7 +624,9 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "overskott_24h": round(sum(surplus[:24]), 1),
         }
 
-        soc_now = float(self.state["soc"])
+        soc_now = soc_virtual = float(self.state["soc"])  # the booking follows the virtual battery
+        if self.controlling and (real := self.real_soc_kwh()) is not None:
+            soc_now = real  # control mode plans from the real battery
         if self.sell_now_active and horizon:
             # "Sälj nu": this hour sells, the rest of the horizon is planned from what is left
             share = float(self.state["sell_now"].get("share", 1.0))
@@ -578,12 +658,14 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         ]
         if self.sell_now_active and self.state["plan"]:
             self.state["plan"][0]["sell_now"] = True
+        self.state["plan_time"] = dt_util.now().isoformat()
+        await self._async_control()
         self._spare_info = self._spare(result.hours, horizon, bp)
         # The rest of today as the plan expects it, booked the same way as finished hours
         n = sum(1 for t in horizon if t.date() == now_h.date())
         stock = self.state["stock"]
         self._saving_rest_today = expected_saving(
-            result.hours[:n], soc_now, stock["kwh"], stock["value"],
+            result.hours[:n], soc_virtual, stock["kwh"], stock["value"],
             price[:n], sell[:n], load[:n], surplus[:n], room[:n], bp,
         )
         # Tomorrow as the plan expects it, once the whole day is in the horizon. The saving is
@@ -594,7 +676,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if m >= 23:  # 23 or 25 hours on daylight saving days
             k = n + m
             self._saving_tomorrow = expected_saving(
-                result.hours[:k], soc_now, stock["kwh"], stock["value"],
+                result.hours[:k], soc_virtual, stock["kwh"], stock["value"],
                 price[:k], sell[:k], load[:k], surplus[:k], room[:k], bp,
             ) - self._saving_rest_today
         # Snapshot of the day's forecast, taken at the first plan after midnight
@@ -772,6 +854,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "solar": getattr(self, "_solar_info", {}),
             "health": self._health(days),
             "guard": self._guard_summary(),
+            "control": self._control_summary(),
             "plan": self.state["plan"],
             "history": self.state["hours"],
             "current_action": cur["action"] if cur else None,
