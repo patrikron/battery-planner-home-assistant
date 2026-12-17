@@ -10,7 +10,7 @@ from homeassistant.core import callback
 from homeassistant.helpers import selector
 
 from .const import (
-    CONF_ALLOW_EXPORT, CONF_CAPACITY, CONF_EFFICIENCY, CONF_EXPORT_ENTITY, CONF_FIRE_ENTITY,
+    CONF_ALLOW_EXPORT, CONF_CAPACITY, CONF_EFFICIENCY, CONF_EXPORT_ENTITY, CONF_FIRE_ENTITY, CONF_IDLE_W,
     CONF_FIRE_THRESHOLD, CONF_FUSE_A, CONF_HEATING_ENTITIES, CONF_OUTDOOR_ENTITY, CONF_WEATHER_ENTITY,
     CONF_CAR_CAPACITY, CONF_CAR_ENERGY_ENTITY, CONF_CAR_PLUG_ENTITY, CONF_CAR_POWER, CONF_CAR_READY_BY,
     CONF_CAR_SOC_ENTITY, CONF_CAR_TARGET_ENTITY, CONF_VVB_ENERGY_ENTITY, CONF_VVB_PLAN_ENTITY,
@@ -43,6 +43,7 @@ def _schema(d: dict[str, Any]) -> vol.Schema:
         vol.Required(CONF_MAX_CHARGE, default=g(CONF_MAX_CHARGE)): _num(0.5, 30, 0.1, "kW"),
         vol.Required(CONF_MAX_DISCHARGE, default=g(CONF_MAX_DISCHARGE)): _num(0.5, 30, 0.1, "kW"),
         vol.Required(CONF_EFFICIENCY, default=g(CONF_EFFICIENCY)): _num(70, 100, 1, "%"),
+        vol.Required(CONF_IDLE_W, default=g(CONF_IDLE_W)): _num(0, 2000, 10, "W"),
         vol.Required(CONF_FUSE_A, default=g(CONF_FUSE_A)): _num(10, 63, 1, "A"),
         vol.Optional(CONF_PHASE_ENTITIES, default=d.get(CONF_PHASE_ENTITIES, [])): selector.EntitySelector(
             selector.EntitySelectorConfig(domain="sensor", multiple=True)),

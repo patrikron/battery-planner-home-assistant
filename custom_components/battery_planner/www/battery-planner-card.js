@@ -13,7 +13,7 @@
  * type: custom:battery-planner-health-card     solprognosens källa och batteriets slitage
  * entity: sensor.batteriplanerare_plan   (valfri, standard)
  */
-const CARD_VERSION = "0.8.1";
+const CARD_VERSION = "0.8.2";
 
 const C = {
   bg: "var(--ha-card-background, var(--card-background-color, #14161b))",
@@ -843,6 +843,7 @@ class BatteryPlannerInsightsCard extends HTMLElement {
           <span>Laddcykler <b>${hl.cykler}</b></span>
           ${hl.cykler_per_ar !== null && hl.cykler_per_ar !== undefined ? `<span>Takt <b>${hl.cykler_per_ar} per år</b></span>` : ""}
           <span>Slitagekostnad <b>${hl.slitagekostnad} kr/kWh</b></span>
+          ${hl.egenforbrukning_w ? `<span>Egenförbrukning <b>${hl.egenforbrukning_w} W</b>, hittills <b>${hl.egenforbrukning_kr} kr</b></span>` : ""}
           ${hl.garanti_forbrukad_pct !== undefined ? `<span>Garanti förbrukad <b>${hl.garanti_forbrukad_pct} %</b></span>` : ""}
           ${hl.garanti_racker_ar !== undefined ? `<span>Garantin räcker <b>${hl.garanti_racker_ar} år</b> i den takten</span>` : ""}
         </div>` : ""}`;

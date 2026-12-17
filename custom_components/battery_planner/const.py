@@ -2,7 +2,7 @@
 
 DOMAIN = "battery_planner"
 NAME = "Batteriplanerare"
-VERSION = "0.8.1"
+VERSION = "0.8.2"
 
 CONF_PRICE_ENTITY = "price_entity"
 CONF_SELL_ENTITY = "sell_entity"
@@ -43,6 +43,7 @@ CONF_SPARE_HEAT_KW = "spare_heat_kw"
 CONF_SPARE_BUFFER = "spare_buffer_pct"
 CONF_PHASE_ENTITIES = "phase_current_entities"
 CONF_PHASE_MARGIN = "phase_margin_a"
+CONF_IDLE_W = "idle_consumption_w"
 
 MODE_SHADOW = "shadow"          # plans and simulates, controls nothing
 MODES = [MODE_SHADOW]
@@ -69,6 +70,7 @@ DEFAULTS = {
     CONF_SPARE_HEAT_KW: 0.0,
     CONF_SPARE_BUFFER: 20,
     CONF_PHASE_MARGIN: 1.0,
+    CONF_IDLE_W: 0,
 }
 
 HISTORY_DAYS = 29
