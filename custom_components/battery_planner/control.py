@@ -76,14 +76,14 @@ def hour_mode(row: dict, capacity: float, reserve_kwh: float, max_soc_pct: float
         kw = grid + solar
         stop = math.ceil(100 * soc_end / capacity - 1e-9) if capacity > 0 else 100
         return Command(BATTERY_FIRST, charge_pct=_pct(kw, charge_full_kw), stop_pct=int(min(max_soc_pct, max(1, stop))),
-                       charge_kw=round(kw, 2), reason=f"laddar {grid:.1f} kWh från nätet")
+                       charge_kw=round(kw, 2), reason=f"laddar {grid:.1f} kWh från nätet".replace(".", ","))
     if mode != CONTROL_FULL:
         return Command(reason="ingen nätladdning")
     to_grid = float(row.get("to_grid", 0.0))
     to_load = float(row.get("to_load", 0.0))
     if to_grid > 0.05:
         return Command(GRID_FIRST, discharge_pct=_pct(to_grid + to_load, discharge_full_kw),
-                       reason=f"säljer {to_grid:.1f} kWh")
+                       reason=f"säljer {to_grid:.1f} kWh".replace(".", ","))
     load = float(row.get("load", 0.0))
     if load > 0.05 and to_load <= 0.05 and solar <= 0.05 and soc_end > reserve_kwh + HOLD_MIN_KWH:
         return Command(GRID_FIRST, discharge_pct=0, reason="sparar batteriet till senare")
