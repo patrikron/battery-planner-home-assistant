@@ -13,7 +13,7 @@
  * type: custom:battery-planner-health-card     solprognosens källa och batteriets slitage
  * entity: sensor.batteriplanerare_plan   (valfri, standard)
  */
-const CARD_VERSION = "0.9.0";
+const CARD_VERSION = "0.10.0";
 
 const C = {
   bg: "var(--ha-card-background, var(--card-background-color, #14161b))",
@@ -307,7 +307,7 @@ class BatteryPlannerCard extends HTMLElement {
       <style>${this._css()}</style>
       <ha-card>
         <div class="head">
-          <div class="title">${c.title}${shadow ? '<span class="badge">Skuggläge</span>' : ""}</div>
+          <div class="title">${c.title}${shadow ? '<span class="badge">Skuggläge</span>' : st.attributes.lage === "styr" ? '<span class="badge">Styrläge</span>' : ""}</div>
           <div class="chip ${cur}"><ha-icon icon="${ACTION_ICON[cur] || ACTION_ICON.idle}"></ha-icon>${ACTION_TXT[cur] || "–"}</div>
         </div>
         <div class="stats">

@@ -1,0 +1,292 @@
+"""Control mode: turns the plan into Growatt work mode slot settings.
+
+The planner owns one work mode slot (1–4). For the current hour it works out what the
+inverter should do, and the slot is set to cover the block of hours from now on that
+want the same thing (never past midnight). The slot therefore ends by itself, so if Home
+Assistant or the planner stops, the inverter falls back to Load first at the end of the
+block.
+
+Modes per hour:
+- charge from the grid: Battery first, grid charge Enabled, charge rate and stop level
+- hold the battery:     Grid first with discharge rate 0 % (only "hela dygnet")
+- sell:                 Grid first with discharge rate > 0 (only "hela dygnet")
+- everything else:      the slot is off, which is Load first
+
+Rules learned on the real inverter:
+- Grid charge, the charge rate and the stop levels are global, not per slot.
+- A Grid first stop level above the state of charge makes the inverter charge from the
+  grid up to that level. The planner therefore never raises those levels, it only lowers
+  them to the reserve.
+- Only values that differ from the inverter's current state are written.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta
+from typing import Any
+
+from homeassistant.core import HomeAssistant
+from homeassistant.util import dt as dt_util
+
+_LOGGER = logging.getLogger(__name__)
+
+LOAD_FIRST = "Load first"
+BATTERY_FIRST = "Battery first"
+GRID_FIRST = "Grid first"
+
+CONTROL_OFF = "av"
+CONTROL_GRID_CHARGE = "natladdning"   # only the hours the plan charges from the grid
+CONTROL_FULL = "hela_dygnet"          # charge, hold and sell
+CONTROL_MODES = [CONTROL_OFF, CONTROL_GRID_CHARGE, CONTROL_FULL]
+
+MIN_GRID_KWH = 0.3      # smaller planned grid charges are rounding noise (0.25 kWh steps), not worth a slot
+HOLD_MIN_KWH = 0.25     # hold only when there is at least this much above the reserve
+LOG_KEEP = 30
+
+
+@dataclass
+class Command:
+    priority: str = LOAD_FIRST          # Load first = the planner's slot is off
+    start: str | None = None            # "HH:MM"
+    end: str | None = None              # "HH:MM", "23:59" for midnight
+    charge_pct: int | None = None       # battery first charge rate
+    stop_pct: int | None = None         # battery first stop charge
+    discharge_pct: int | None = None    # grid first discharge rate
+    charge_kw: float = 0.0              # planned charge power (before the fuse guard)
+    reason: str = ""
+
+    def as_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _pct(kw: float, full_kw: float) -> int:
+    return int(max(1, min(100, math.ceil(100 * kw / max(0.1, full_kw) - 1e-9))))
+
+
+def hour_mode(row: dict, capacity: float, reserve_kwh: float, max_soc_pct: float, mode: str,
+              charge_full_kw: float, discharge_full_kw: float) -> Command:
+    """What the inverter should do in the hour of plan row ``row``."""
+    grid = float(row.get("grid_charge", 0.0))
+    solar = float(row.get("solar_charge", 0.0))
+    soc_end = float(row.get("soc_end", 0.0))
+    if grid >= MIN_GRID_KWH:
+        kw = grid + solar
+        stop = math.ceil(100 * soc_end / capacity - 1e-9) if capacity > 0 else 100
+        return Command(BATTERY_FIRST, charge_pct=_pct(kw, charge_full_kw), stop_pct=int(min(max_soc_pct, max(1, stop))),
+                       charge_kw=round(kw, 2), reason=f"laddar {grid:.1f} kWh från nätet")
+    if mode != CONTROL_FULL:
+        return Command(reason="ingen nätladdning")
+    to_grid = float(row.get("to_grid", 0.0))
+    to_load = float(row.get("to_load", 0.0))
+    if to_grid > 0.05:
+        return Command(GRID_FIRST, discharge_pct=_pct(to_grid + to_load, discharge_full_kw),
+                       reason=f"säljer {to_grid:.1f} kWh")
+    load = float(row.get("load", 0.0))
+    if load > 0.05 and to_load <= 0.05 and solar <= 0.05 and soc_end > reserve_kwh + HOLD_MIN_KWH:
+        return Command(GRID_FIRST, discharge_pct=0, reason="sparar batteriet till senare")
+    return Command(reason="vanlig drift")
+
+
+def _same(a: Command, b: Command) -> bool:
+    """Hours that can share the slot. Holding (0 %) and selling are different blocks."""
+    return a.priority == b.priority and bool(a.discharge_pct) == bool(b.discharge_pct)
+
+
+def _hhmm(t: datetime) -> str:
+    return t.strftime("%H:%M")
+
+
+def plan_command(rows: list[dict], now: datetime, capacity: float, reserve_kwh: float, max_soc_pct: float,
+                 mode: str, charge_full_kw: float, discharge_full_kw: float) -> Command:
+    """The command for the current hour, with the slot covering the block of equal hours."""
+    parsed = []
+    for r in rows or []:
+        t = dt_util.parse_datetime(str(r.get("start")))
+        if t is not None:
+            parsed.append((dt_util.as_local(t), r))
+    idx = next((i for i, (t, _r) in enumerate(parsed) if t <= now < t + timedelta(hours=1)), None)
+    if idx is None:
+        return Command(reason="planen saknas")
+
+    def m(r):
+        return hour_mode(r, capacity, reserve_kwh, max_soc_pct, mode, charge_full_kw, discharge_full_kw)
+
+    start_t, row = parsed[idx]
+    cmd = m(row)
+    if cmd.priority == LOAD_FIRST:
+        return cmd
+    end_t = start_t + timedelta(hours=1)
+    for t, r in parsed[idx + 1:]:
+        if t != end_t or t.date() != start_t.date() or not _same(m(r), cmd):
+            break
+        end_t = t + timedelta(hours=1)
+    cmd.start = _hhmm(start_t)
+    cmd.end = "23:59" if end_t.date() != start_t.date() else _hhmm(end_t)
+    return cmd
+
+
+class InverterControl:
+    """Writes commands to the inverter's entities, only what differs from their state."""
+
+    def __init__(self, hass: HomeAssistant, prefix: str, slot: int, mode: str, reserve_pct: int,
+                 store: dict[str, Any]) -> None:
+        self.hass = hass
+        self.prefix = prefix.strip().strip(".").removeprefix("select.")
+        self.slot = int(slot)
+        self.mode = mode
+        self.reserve_pct = int(reserve_pct)
+        self.store = store              # persisted: {"owned": bool, "log": [...]}
+        self.store.setdefault("owned", False)
+        self.store.setdefault("log", [])
+        self.error: str | None = None
+        self.last: Command | None = None
+
+    # ---------- entity ids ----------
+    def _e(self, domain: str, name: str) -> str:
+        return f"{domain}.{self.prefix}_{name}"
+
+    def slot_ids(self, n: int) -> dict[str, str]:
+        return {
+            "enabled": self._e("switch", f"work_mode_slot_{n}_enabled"),
+            "start": self._e("select", f"work_mode_slot_{n}_start"),
+            "end": self._e("select", f"work_mode_slot_{n}_end"),
+            "priority": self._e("select", f"work_mode_slot_{n}_priority"),
+        }
+
+    @property
+    def grid_charge_id(self) -> str:
+        return self._e("select", "battery_first_grid_charge")
+
+    @property
+    def charge_rate_id(self) -> str:
+        return self._e("number", "battery_first_charge_rate")
+
+    @property
+    def stop_charge_id(self) -> str:
+        return self._e("number", "battery_first_stop_charge")
+
+    @property
+    def discharge_rate_id(self) -> str:
+        return self._e("number", "grid_first_discharge_rate")
+
+    @property
+    def stop_discharge_ids(self) -> list[str]:
+        return [self._e("number", "grid_first_stop_discharge"), self._e("number", "grid_first_stop_discharge_on_grid")]
+
+    # ---------- steps ----------
+    def steps(self, cmd: Command) -> list[tuple[str, Any]]:
+        """Ordered (entity, value) pairs. Leaving a mode turns the slot off first, entering one
+        sets the global values first and turns the slot on last."""
+        out: list[tuple[str, Any]] = []
+        # Never leave a Grid first stop level above the reserve (it would charge from the grid)
+        for eid in self.stop_discharge_ids:
+            out.append((eid, ("max", self.reserve_pct)))
+        own = self.slot_ids(self.slot)
+        if self.mode == CONTROL_FULL:
+            for n in range(1, 5):
+                if n != self.slot:
+                    out.append((self.slot_ids(n)["enabled"], "off"))
+        if cmd.priority == LOAD_FIRST:
+            out.append((own["enabled"], "off"))
+            out.append((self.grid_charge_id, "Disabled"))
+            if self.mode == CONTROL_FULL:
+                out.append((self.discharge_rate_id, 0))   # an earlier sale must not linger
+            return out
+        if cmd.priority == BATTERY_FIRST:
+            out.append((self.stop_charge_id, cmd.stop_pct))
+            out.append((self.charge_rate_id, cmd.charge_pct))
+            out.append((self.grid_charge_id, "Enabled"))
+        else:
+            out.append((self.discharge_rate_id, cmd.discharge_pct))
+            out.append((self.grid_charge_id, "Disabled"))
+        out.append((own["start"], cmd.start))
+        out.append((own["end"], cmd.end))
+        out.append((own["priority"], cmd.priority))
+        out.append((own["enabled"], "on"))
+        return out
+
+    def release_steps(self) -> list[tuple[str, Any]]:
+        """Hand the inverter back: the planner's slot off and grid charge off."""
+        return [(self.slot_ids(self.slot)["enabled"], "off"), (self.grid_charge_id, "Disabled")]
+
+    # ---------- writing ----------
+    async def async_apply(self, cmd: Command) -> list[str]:
+        self.last = cmd
+        written = await self._run(self.steps(cmd))
+        if cmd.priority != LOAD_FIRST:
+            self.store["owned"] = True
+        return written
+
+    async def async_set_rate(self, pct: int) -> list[str]:
+        if self.last is None or self.last.priority != BATTERY_FIRST:
+            return []
+        return await self._run([(self.charge_rate_id, pct)])
+
+    async def async_release(self) -> list[str]:
+        written = await self._run(self.release_steps())
+        if self.error is None:
+            self.store["owned"] = False
+        return written
+
+    async def _run(self, steps: list[tuple[str, Any]]) -> list[str]:
+        self.error = None
+        written: list[str] = []
+        for eid, value in steps:
+            st = self.hass.states.get(eid)
+            if st is None or st.state in ("unknown", "unavailable"):
+                self.error = f"{eid} saknas eller är otillgänglig"
+                break
+            domain = eid.split(".", 1)[0]
+            try:
+                if isinstance(value, tuple):          # ("max", limit): lower only
+                    if float(st.state) <= value[1]:
+                        continue
+                    value = value[1]
+                if domain == "number":
+                    if abs(float(st.state) - float(value)) < 0.5:
+                        continue
+                    await self.hass.services.async_call("number", "set_value", {"entity_id": eid, "value": value},
+                                                        blocking=True)
+                elif domain == "select":
+                    if st.state == value:
+                        continue
+                    if value not in (st.attributes.get("options") or [value]):
+                        self.error = f"{eid} har inget val {value}"
+                        break
+                    await self.hass.services.async_call("select", "select_option", {"entity_id": eid, "option": value},
+                                                        blocking=True)
+                elif domain == "switch":
+                    if st.state == value:
+                        continue
+                    await self.hass.services.async_call("switch", f"turn_{value}", {"entity_id": eid}, blocking=True)
+            except Exception as err:  # noqa: BLE001
+                self.error = f"{eid}: {err}"
+                break
+            written.append(f"{eid}={value}")
+        if written or self.error:
+            entry = {"tid": dt_util.now().isoformat(timespec="seconds"), "skrev": written}
+            if self.error:
+                entry["fel"] = self.error
+                _LOGGER.warning("Styrläget kunde inte skriva till växelriktaren: %s", self.error)
+            log = self.store["log"]
+            log.append(entry)
+            del log[:-LOG_KEEP]
+        return written
+
+    def info(self) -> dict[str, Any]:
+        others = []
+        for n in range(1, 5):
+            if n == self.slot:
+                continue
+            st = self.hass.states.get(self.slot_ids(n)["enabled"])
+            if st is not None and st.state == "on":
+                others.append(n)
+        return {
+            "slot": self.slot,
+            "fel": self.error,
+            "andra_aktiva_slottar": others,
+            "logg": self.store["log"][-10:],
+        }
