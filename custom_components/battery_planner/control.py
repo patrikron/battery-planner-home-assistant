@@ -17,6 +17,8 @@ Rules learned on the real inverter:
 - A Grid first stop level above the state of charge makes the inverter charge from the
   grid up to that level. The planner therefore never raises those levels, it only lowers
   them to the reserve.
+- The Grid first discharge rate also limits discharge in Load first, so it goes back to
+  100 % when a hold or a sale ends ("hela dygnet").
 - Only values that differ from the inverter's current state are written.
 """
 
@@ -45,6 +47,7 @@ CONTROL_MODES = [CONTROL_OFF, CONTROL_GRID_CHARGE, CONTROL_FULL]
 MIN_GRID_KWH = 0.3      # smaller planned grid charges are rounding noise (0.25 kWh steps), not worth a slot
 HOLD_MIN_KWH = 0.25     # hold only when there is at least this much above the reserve
 LOG_KEEP = 30
+LOAD_FIRST_DISCHARGE_PCT = 100   # grid_first_discharge_rate also caps discharge in Load first
 
 
 @dataclass
@@ -193,7 +196,9 @@ class InverterControl:
             out.append((own["enabled"], "off"))
             out.append((self.grid_charge_id, "Disabled"))
             if self.mode == CONTROL_FULL:
-                out.append((self.discharge_rate_id, 0))   # an earlier sale must not linger
+                # The discharge rate also limits Load first: 0 % (from holding) would stop the
+                # battery from covering the house
+                out.append((self.discharge_rate_id, LOAD_FIRST_DISCHARGE_PCT))
             return out
         if cmd.priority == BATTERY_FIRST:
             out.append((self.stop_charge_id, cmd.stop_pct))
@@ -284,8 +289,14 @@ class InverterControl:
             st = self.hass.states.get(self.slot_ids(n)["enabled"])
             if st is not None and st.state == "on":
                 others.append(n)
+        rate = self.hass.states.get(self.discharge_rate_id)
+        try:
+            rate_pct = float(rate.state) if rate is not None else None
+        except ValueError:
+            rate_pct = None
         return {
             "slot": self.slot,
+            "urladdning_pct": rate_pct,
             "fel": self.error,
             "andra_aktiva_slottar": others,
             "logg": self.store["log"][-10:],

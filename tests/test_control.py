@@ -193,3 +193,12 @@ async def test_control_mode_falls_back_to_load_first(hass):
     plan = hass.states.get("sensor.batteriplanerare_plan")
     assert plan.attributes["lage"] == "styr"
     assert plan.attributes["styrning"]["lage"] == CONTROL_GRID_CHARGE
+
+
+async def test_full_mode_load_first_restores_discharge_rate(hass):
+    _inverter(hass)
+    svc = _services(hass)
+    ctl = InverterControl(hass, P, 1, CONTROL_FULL, 10, {})
+    assert ctl.info()["urladdning_pct"] == 0
+    await ctl.async_apply(Command(reason="vanlig drift"))
+    assert _calls(svc)[f"number.{P}_grid_first_discharge_rate"] == 100
