@@ -6,6 +6,7 @@
  *   Flikar "Närmaste dygnet", "Imorgon" och "Historik" (vad batteriet gjorde, dag för dag, ca 8 dygn bakåt).
  *   collapsed: true       (allt under raden "Laddar …, används …" fälls ihop bakom "Visa mer")
  *   show_controls: true   (snabbinställningar: "Tillåt export" och "Sälj nu")
+ *   show_inverter: true   (rad med styrläge och vad växelriktaren ska göra nu)
  *   export_entity: switch.batteriplanerare_tillat_export
  *   sell_now_entity: switch.batteriplanerare_salj_nu
  * type: custom:battery-planner-insights-card   scenarier, besparing per dag, prognos mot utfall
@@ -13,7 +14,7 @@
  * type: custom:battery-planner-health-card     solprognosens källa och batteriets slitage
  * entity: sensor.batteriplanerare_plan   (valfri, standard)
  */
-const CARD_VERSION = "0.10.0";
+const CARD_VERSION = "0.10.1";
 
 const C = {
   bg: "var(--ha-card-background, var(--card-background-color, #14161b))",
@@ -30,6 +31,7 @@ const C = {
   sunHouse: "#fff1a8",
 };
 
+const CONTROL_TXT = { natladdning: "Styr nätladdning", hela_dygnet: "Styr hela dygnet" };
 const ACTION_TXT = { charge: "Laddar", discharge: "Levererar", idle: "Väntar" };
 const ACTION_ICON = { charge: "mdi:battery-arrow-up", discharge: "mdi:battery-arrow-down", idle: "mdi:battery-clock" };
 
@@ -166,6 +168,7 @@ class BatteryPlannerCard extends HTMLElement {
       charging_rows: 6,
       collapsed: true,
       show_controls: true,
+      show_inverter: true,
       export_entity: "switch.batteriplanerare_tillat_export",
       sell_now_entity: "switch.batteriplanerare_salj_nu",
       ...config,
@@ -307,7 +310,7 @@ class BatteryPlannerCard extends HTMLElement {
       <style>${this._css()}</style>
       <ha-card>
         <div class="head">
-          <div class="title">${c.title}${shadow ? '<span class="badge">Skuggläge</span>' : st.attributes.lage === "styr" ? '<span class="badge">Styrläge</span>' : ""}</div>
+          <div class="title">${c.title}${shadow ? '<span class="badge">Skuggläge</span>' : st.attributes.lage === "styr" ? `<span class="badge on">${CONTROL_TXT[(st.attributes.styrning || {}).lage] || "Styrläge"}</span>` : ""}</div>
           <div class="chip ${cur}"><ha-icon icon="${ACTION_ICON[cur] || ACTION_ICON.idle}"></ha-icon>${ACTION_TXT[cur] || "–"}</div>
         </div>
         <div class="stats">
@@ -339,6 +342,7 @@ class BatteryPlannerCard extends HTMLElement {
             ? `<div class="next" title="Det planen räknar med att spara imorgon, bokfört som en vanlig dag"><ha-icon icon="mdi:piggy-bank-outline"></ha-icon>Beräknad besparing imorgon: <b>${fmtKr(tomFc)}</b></div>`
             : "") + this._daySchedule(tom)
           : `<div class="next"><ha-icon icon="mdi:clock-outline"></ha-icon>${nextEventText(plan)}</div>`}
+        ${c.show_inverter && view === "next" ? this._inverter(st.attributes.styrning) : ""}
         ${c.show_controls ? this._controls() : ""}
         ${this._more(view, `
         ${c.show_charging && view !== "history" ? this._charging(st.attributes.plan || []) : ""}
@@ -387,6 +391,29 @@ class BatteryPlannerCard extends HTMLElement {
           : `<button class="ctrl" data-ask-sell aria-pressed="false" title="Sälj från batteriet resten av timmen, ner till reserven. Du får bekräfta först.">
               <ha-icon icon="mdi:cash-fast"></ha-icon>Sälj nu</button>`}
     </div>`;
+  }
+
+  /** What the control mode wants from the inverter now, any error and the last write. */
+  _inverter(s) {
+    if (!s || !s.nu) return "";
+    const n = s.nu;
+    const parts = [n.priority];
+    if (n.start && n.end) parts.push(`${n.start}–${n.end}`);
+    if (n.priority === "Battery first") parts.push(`${n.charge_pct} % · stopp ${n.stop_pct} %`);
+    if (n.priority === "Grid first") parts.push(n.discharge_pct ? `säljer ${n.discharge_pct} %` : "håller batteriet");
+    const writes = s.skriver;
+    const log = (s.logg || []).filter((l) => (l.skrev || []).length);
+    const last = log.length ? new Date(log[log.length - 1].tid) : null;
+    const lastTxt = last ? ` · skrev senast ${last.toLocaleDateString("sv-SE") === new Date().toLocaleDateString("sv-SE") ? "" : last.toLocaleDateString("sv-SE", { day: "numeric", month: "short" }) + " "}${last.toLocaleTimeString("sv-SE", { hour: "2-digit", minute: "2-digit" })}` : "";
+    const others = (s.andra_aktiva_slottar || []);
+    const head = writes ? `Växelriktaren (slot ${s.slot})` : "Styrningen skulle sätta";
+    return `<div class="inv ${writes ? "on" : ""}" title="${writes ? "Planeraren styr växelriktaren" : "Skuggläge: inget skrivs till växelriktaren"}">
+      <ha-icon icon="mdi:solar-power-variant"></ha-icon>
+      <div><div>${head}: <b>${parts.join(" · ")}</b></div>
+      <div class="why">${n.reason || ""}${writes ? lastTxt : ""}</div></div>
+    </div>
+    ${s.fel ? `<div class="inv err"><ha-icon icon="mdi:alert-circle-outline"></ha-icon><div>Kunde inte skriva till växelriktaren: ${s.fel}</div></div>` : ""}
+    ${writes && others.length ? `<div class="inv warn"><ha-icon icon="mdi:alert-outline"></ha-icon><div>Slot ${others.join(", ")} är också på. Nätladdning och stoppnivåer gäller för alla slottar.</div></div>` : ""}`;
   }
 
   /** Everything below the summary line, folded away behind "Visa mer" unless collapsed: false. */
@@ -656,6 +683,14 @@ class BatteryPlannerCard extends HTMLElement {
       .daynav button[disabled] { opacity:0.3; cursor:default; }
       .dot { display:inline-block; width:9px; height:9px; border-radius:50%; margin-right:2px; }
       .dot.ch { background:${C.cyan}; } .dot.sun { background:#ffd54a; } .dot.dis { background:${C.amber}; } .dot.sell { background:${C.sell}; }
+      .badge.on { color:${C.cyan}; border-color:${C.cyan}; }
+      .inv { display:flex; align-items:center; gap:8px; margin-top:6px; padding:8px 12px; border-radius:10px; background:rgba(127,127,127,0.06); font-size:0.9em; color:${C.muted}; }
+      .inv b { color:${C.text}; font-weight:600; }
+      .inv.on { background:rgba(34,195,230,0.10); color:${C.text}; }
+      .inv .why { font-size:0.85em; color:${C.muted}; }
+      .inv.err { background:rgba(255,95,109,0.14); color:${C.now}; }
+      .inv.warn { background:rgba(245,165,36,0.12); color:${C.amber}; }
+      .inv ha-icon { --mdc-icon-size:18px; flex:none; }
       .next { display:flex; align-items:center; gap:8px; padding:10px 12px; border-radius:10px; background:rgba(127,127,127,0.1); font-size:0.95em; }
       .next ha-icon { --mdc-icon-size:18px; color:${C.cyan}; }
       .ctrls { display:flex; flex-wrap:wrap; gap:8px; margin-top:8px; }

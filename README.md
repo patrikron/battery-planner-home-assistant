@@ -159,6 +159,8 @@ Varje timme översätts planen till ett läge:
 - Säkringsskyddet sänker laddtakten när en fas går över målet.
 - När du stänger av styrläget stänger planeraren av sin egen slot och nätladdningen en gång, om den själv har slagit på dem.
 
+Kortet visar en rad under planen med vad växelriktaren ska göra nu, fel och varningar om andra slottar som är på (`show_inverter: false` döljer den).
+
 `sensor.batteriplanerare_vaxelriktarlage` visar vad planeraren vill att växelriktaren gör just nu, även i skuggläget, så att du kan jämföra innan du slår på styrningen. Attributen visar sloten, fel, andra aktiva slottar och de senaste skrivningarna.
 
 ## Kända begränsningar
