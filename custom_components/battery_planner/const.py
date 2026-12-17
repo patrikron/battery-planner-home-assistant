@@ -2,7 +2,7 @@
 
 DOMAIN = "battery_planner"
 NAME = "Batteriplanerare"
-VERSION = "0.10.2"
+VERSION = "0.11.0"
 
 CONF_PRICE_ENTITY = "price_entity"
 CONF_SELL_ENTITY = "sell_entity"
@@ -51,6 +51,7 @@ CONF_CONTROL_SLOT = "control_slot"
 CONF_INVERTER_PREFIX = "inverter_prefix"
 CONF_CHARGE_FULL_KW = "charge_full_kw"
 CONF_BATT_POWER_ENTITY = "battery_power_entity"
+CONF_SLEEP_HOLD = "sleep_hold"
 
 MODE_SHADOW = "shadow"          # plans and simulates, controls nothing
 MODES = [MODE_SHADOW]
@@ -82,6 +83,7 @@ DEFAULTS = {
     CONF_CONTROL_SLOT: 1,
     CONF_INVERTER_PREFIX: "growatt_tl_x_xh_tl3_xh",
     CONF_CHARGE_FULL_KW: 0.0,
+    CONF_SLEEP_HOLD: False,
 }
 
 HISTORY_DAYS = 29

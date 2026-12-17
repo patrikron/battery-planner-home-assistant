@@ -157,6 +157,7 @@ Varje timme översätts planen till ett läge:
 - Saknas planen i mer än 3 timmar går den till Load first. Saknas en entitet skrivs ingenting, och felet visas.
 - I styrläget planeras från den riktiga laddnivån (om fältet är ifyllt). Bokföringen följer fortfarande det virtuella batteriet.
 - Säkringsskyddet sänker laddtakten när en fas går över målet.
+- **Viloläge** (valfritt, bara "hela dygnet"): när planen sparar batteriet minst 2 timmar kan det göras med Load first och stoppnivån "On-grid" satt 1 % under laddnivån, i stället för Grid first 0 %. Batteriet täcker då huset ner till den nivån, och växelriktaren somnar efter en stund i stället för att dra cirka 170 W i tomgång. Nätladdningen stängs av före stoppnivån höjs, och nivån sänks till reserven igen innan nästa laddning. Inte långtidstestat: prova först för hand om din växelriktare somnar vid en stoppnivå över reserven och vaknar när den sänks.
 - Urladdningstakten för Grid first begränsar urladdningen även i Load first. Står den på 0 % täcker batteriet inte huset. "Hela dygnet" sätter tillbaka den till 100 % när en sparad eller såld period slutar. "Bara nätladdningen" rör den inte, men kortet varnar när den står på 0 %.
 - När du stänger av styrläget stänger planeraren av sin egen slot och nätladdningen en gång, om den själv har slagit på dem.
 

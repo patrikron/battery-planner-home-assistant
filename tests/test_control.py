@@ -202,3 +202,45 @@ async def test_full_mode_load_first_restores_discharge_rate(hass):
     assert ctl.info()["urladdning_pct"] == 0
     await ctl.async_apply(Command(reason="vanlig drift"))
     assert _calls(svc)[f"number.{P}_grid_first_discharge_rate"] == 100
+
+
+async def test_sleep_hold_sets_on_grid_stop_after_grid_charge_off(hass):
+    _inverter(hass)
+    svc = _services(hass)
+    ctl = InverterControl(hass, P, 1, CONTROL_FULL, 10, {})
+    steps = ctl.steps(Command(hold_stop_pct=45))
+    ids = [e for e, _v in steps]
+    on_grid = f"number.{P}_grid_first_stop_discharge_on_grid"
+    assert ids.count(on_grid) == 1                     # not lowered to the reserve first
+    assert ids.index(f"select.{P}_battery_first_grid_charge") < ids.index(on_grid)
+    await ctl.async_apply(Command(hold_stop_pct=45))
+    calls = _calls(svc)
+    assert calls[on_grid] == 45
+    assert calls[f"select.{P}_battery_first_grid_charge"] == "Disabled"
+    assert calls[f"switch.{P}_work_mode_slot_1_enabled"] == "off"
+
+    # The next plain Load first or a charge lowers it back to the reserve before anything else
+    hass.states.async_set(on_grid, "45")
+    svc = _services(hass)
+    await ctl.async_apply(Command(BATTERY_FIRST, "02:00", "05:00", charge_pct=30, stop_pct=60))
+    assert _calls(svc)[on_grid] == 10
+
+
+async def test_coordinator_sleep_hold_keeps_level_for_the_block(hass):
+    entry, _svc = await _setup(hass, CONTROL_FULL)
+    coord = hass.data[DOMAIN][entry.entry_id]
+    hass.config_entries.async_update_entry(entry, options={**entry.data, "sleep_hold": True, "soc_entity": "sensor.soc"})
+    await hass.async_block_till_done()
+    coord = hass.data[DOMAIN][entry.entry_id]
+    hass.states.async_set("sensor.soc", "60")
+    hold = Command(GRID_FIRST, "17:00", "21:00", discharge_pct=0)
+    first = coord._sleep_hold(hold)
+    assert first.priority == LOAD_FIRST and first.hold_stop_pct == 59
+    hass.states.async_set("sensor.soc", "55")
+    later = coord._sleep_hold(Command(GRID_FIRST, "20:00", "21:00", discharge_pct=0))
+    assert later.hold_stop_pct == 59                  # same block: the level does not creep down
+    short = coord._sleep_hold(Command(GRID_FIRST, "22:00", "23:00", discharge_pct=0))
+    assert short.priority == GRID_FIRST               # one hour: not worth sleeping
+    coord.state.pop("sleep_hold", None)
+    hass.states.async_set("sensor.soc", "11")
+    assert coord._sleep_hold(hold).priority == GRID_FIRST   # nothing above the reserve to hold

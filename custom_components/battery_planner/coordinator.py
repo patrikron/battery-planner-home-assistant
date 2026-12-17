@@ -29,8 +29,11 @@ from .const import (
     CONF_SOC_ENTITY, CONF_BATT_IN_ENTITY, CONF_BATT_OUT_ENTITY,
     CONF_PHASE_ENTITIES, CONF_PHASE_MARGIN, GUARD_HOLD_S, GUARD_RECOVER_S, GUARD_STEP_PCT,
     CONF_CONTROL_MODE, CONF_CONTROL_SLOT, CONF_INVERTER_PREFIX, CONF_CHARGE_FULL_KW, CONF_BATT_POWER_ENTITY,
+    CONF_SLEEP_HOLD,
 )
-from .control import BATTERY_FIRST, CONTROL_MODES, CONTROL_OFF, Command, InverterControl, plan_command
+from .control import (
+    BATTERY_FIRST, CONTROL_MODES, CONTROL_OFF, GRID_FIRST, SLEEP_HOLD_MIN_H, Command, InverterControl, plan_command,
+)
 from .loads import car_need_kwh, next_ready_by, schedule_car, spans, vvb_schedule
 from .forecast import (
     DEFAULT_FIRE_FACTORS, build_profile, fit_heating, forecast, heating_forecast, heating_model,
@@ -312,6 +315,8 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def _async_control(self, plan_ok: bool = True) -> None:
         """Compute what the inverter should do. In control mode also write it."""
         cmd = self._make_command(plan_ok)
+        if self.control_mode == "hela_dygnet":
+            cmd = self._sleep_hold(cmd)
         self._command = cmd
         if self.control is None:
             return
@@ -323,6 +328,34 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if cmd.priority == BATTERY_FIRST:
             cmd = replace(cmd, charge_pct=self._charge_pct(cmd))  # self._command keeps the plan's rate
         await self.control.async_apply(cmd)
+
+    def _sleep_hold(self, cmd: Command) -> Command:
+        """Hold the battery with Load first and the on-grid stop level just under the state of
+        charge, so the inverter can fall asleep, instead of Grid first 0 % (which idles at ~170 W).
+
+        The level is fixed for the whole block, otherwise it would follow the state of charge down.
+        """
+        if not (self._opt(CONF_SLEEP_HOLD) and cmd.priority == GRID_FIRST and cmd.discharge_pct == 0
+                and cmd.start and cmd.end):
+            self.state.pop("sleep_hold", None)
+            return cmd
+        # The block keeps its end while the slot start moves with the hour, so the end names it
+        key = f"{dt_util.now().date().isoformat()} {cmd.end}"
+        held = self.state.get("sleep_hold")
+        h0, h1 = int(cmd.start[:2]), 24 if cmd.end == "23:59" else int(cmd.end[:2])
+        if held and held.get("key") == key:
+            pct = held["pct"]
+        elif h1 - h0 < SLEEP_HOLD_MIN_H:
+            self.state.pop("sleep_hold", None)
+            return cmd
+        else:
+            soc = self._float_state(self._opt(CONF_SOC_ENTITY)) if self._opt(CONF_SOC_ENTITY) else None
+            reserve = float(self._opt(CONF_MIN_SOC))
+            if soc is None or soc - 1 <= reserve:
+                return cmd   # no real state of charge, or nothing to hold above the reserve
+            pct = int(soc) - 1
+            self.state["sleep_hold"] = {"key": key, "pct": pct}
+        return Command(hold_stop_pct=pct, reason=f"sparar batteriet i viloläge (stopp {pct} %)")
 
     def _control_summary(self) -> dict[str, Any]:
         cmd = self._command
