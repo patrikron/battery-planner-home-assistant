@@ -20,6 +20,7 @@ from .const import (
     CONF_SPARE_HEAT_KW, CONF_SPARE_BUFFER,
     CONF_PHASE_ENTITIES, CONF_PHASE_MARGIN, CONF_SOC_ENTITY, CONF_BATT_IN_ENTITY, CONF_BATT_OUT_ENTITY,
     CONF_CONTROL_MODE, CONF_CONTROL_SLOT, CONF_INVERTER_PREFIX, CONF_CHARGE_FULL_KW, CONF_BATT_POWER_ENTITY,
+    CONF_SLEEP_HOLD,
 )
 from .control import CONTROL_FULL, CONTROL_GRID_CHARGE, CONTROL_OFF
 
@@ -91,6 +92,7 @@ def _schema(d: dict[str, Any]) -> vol.Schema:
         vol.Required(CONF_INVERTER_PREFIX, default=g(CONF_INVERTER_PREFIX)): selector.TextSelector(),
         vol.Required(CONF_CONTROL_SLOT, default=g(CONF_CONTROL_SLOT)): _num(1, 4, 1),
         vol.Required(CONF_CHARGE_FULL_KW, default=g(CONF_CHARGE_FULL_KW)): _num(0, 30, 0.1, "kW"),
+        vol.Required(CONF_SLEEP_HOLD, default=g(CONF_SLEEP_HOLD)): selector.BooleanSelector(),
         vol.Optional(CONF_BATT_POWER_ENTITY, default=d.get(CONF_BATT_POWER_ENTITY, vol.UNDEFINED)): sensor,
     }
     return vol.Schema(fields)

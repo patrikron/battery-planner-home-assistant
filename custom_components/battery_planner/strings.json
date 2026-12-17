@@ -50,7 +50,8 @@
           "inverter_prefix": "Inverter entity prefix (without domain)",
           "control_slot": "Work mode slot the planner owns (1–4)",
           "charge_full_kw": "Charge power at 100 % charge rate (0 = max charge power)",
-          "battery_power_entity": "Real battery power (W, positive when charging, optional)"
+          "battery_power_entity": "Real battery power (W, positive when charging, optional)",
+          "sleep_hold": "Hold the battery in sleep mode (Load first + stop level) instead of Grid first 0 % (only 'whole day', holds of 2 h or more)"
         }
       }
     },
@@ -108,7 +109,8 @@
           "inverter_prefix": "Inverter entity prefix (without domain)",
           "control_slot": "Work mode slot the planner owns (1–4)",
           "charge_full_kw": "Charge power at 100 % charge rate (0 = max charge power)",
-          "battery_power_entity": "Real battery power (W, positive when charging, optional)"
+          "battery_power_entity": "Real battery power (W, positive when charging, optional)",
+          "sleep_hold": "Hold the battery in sleep mode (Load first + stop level) instead of Grid first 0 % (only 'whole day', holds of 2 h or more)"
         }
       }
     },

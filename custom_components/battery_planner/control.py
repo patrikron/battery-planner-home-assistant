@@ -47,6 +47,7 @@ CONTROL_MODES = [CONTROL_OFF, CONTROL_GRID_CHARGE, CONTROL_FULL]
 MIN_GRID_KWH = 0.3      # smaller planned grid charges are rounding noise (0.25 kWh steps), not worth a slot
 HOLD_MIN_KWH = 0.25     # hold only when there is at least this much above the reserve
 LOG_KEEP = 30
+SLEEP_HOLD_MIN_H = 2   # a sleep hold only pays off when the battery is held this long (it falls asleep after ~45 min)
 LOAD_FIRST_DISCHARGE_PCT = 100   # grid_first_discharge_rate also caps discharge in Load first
 
 
@@ -59,6 +60,7 @@ class Command:
     stop_pct: int | None = None         # battery first stop charge
     discharge_pct: int | None = None    # grid first discharge rate
     charge_kw: float = 0.0              # planned charge power (before the fuse guard)
+    hold_stop_pct: int | None = None    # sleep hold: Load first with the on-grid stop level here
     reason: str = ""
 
     def as_dict(self) -> dict[str, Any]:
@@ -184,8 +186,11 @@ class InverterControl:
         """Ordered (entity, value) pairs. Leaving a mode turns the slot off first, entering one
         sets the global values first and turns the slot on last."""
         out: list[tuple[str, Any]] = []
-        # Never leave a Grid first stop level above the reserve (it would charge from the grid)
+        # Never leave a Grid first stop level above the reserve (it would charge from the grid),
+        # except the on-grid level of a sleep hold, which is set below only after grid charge is off
         for eid in self.stop_discharge_ids:
+            if cmd.hold_stop_pct is not None and eid == self.stop_discharge_ids[1]:
+                continue
             out.append((eid, ("max", self.reserve_pct)))
         own = self.slot_ids(self.slot)
         if self.mode == CONTROL_FULL:
@@ -199,6 +204,10 @@ class InverterControl:
                 # The discharge rate also limits Load first: 0 % (from holding) would stop the
                 # battery from covering the house
                 out.append((self.discharge_rate_id, LOAD_FIRST_DISCHARGE_PCT))
+            if cmd.hold_stop_pct is not None:
+                # Sleep hold: the battery covers the house down to this level, then the inverter
+                # goes to sleep (no idle draw). Safe only with grid charge off, set just above.
+                out.append((self.stop_discharge_ids[1], cmd.hold_stop_pct))
             return out
         if cmd.priority == BATTERY_FIRST:
             out.append((self.stop_charge_id, cmd.stop_pct))
