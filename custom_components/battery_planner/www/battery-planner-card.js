@@ -17,7 +17,7 @@
  * type: custom:battery-planner-health-card     solprognosens källa och batteriets slitage
  * entity: sensor.batteriplanerare_plan   (valfri, standard)
  */
-const CARD_VERSION = "0.15.1";
+const CARD_VERSION = "0.15.2";
 
 const C = {
   bg: "var(--ha-card-background, var(--card-background-color, #14161b))",
@@ -256,7 +256,7 @@ class BatteryPlannerCard extends HTMLElement {
     const c = this._config || {};
     const sig = [c.entity, c.soc_entity, c.soc_kwh_entity, c.today_entity, c.month_entity, c.error_entity,
       c.export_entity, c.sell_now_entity, c.stop_entity, c.use_entity, c.charge_entity]
-      .map((id) => (hass.states[id] ? hass.states[id].last_updated : "")).join("|") + "|" + this._sleepHtml() + "|" + this._liveRate((hass.states[c.entity] || { attributes: {} }).attributes.styrning);
+      .map((id) => (hass.states[id] ? hass.states[id].last_updated : "")).join("|") + "|" + this._sleepHtml() + "|" + this._headChip(hass.states[c.entity], "") + "|" + this._liveRate((hass.states[c.entity] || { attributes: {} }).attributes.styrning);
     if (sig === this._sig) return;
     this._sig = sig;
     this._render();
@@ -334,7 +334,7 @@ class BatteryPlannerCard extends HTMLElement {
       <ha-card>
         <div class="head">
           <div class="title">${c.title}${shadow ? '<span class="badge">Skuggläge</span>' : st.attributes.lage === "styr" ? `<span class="badge on">${CONTROL_TXT[(st.attributes.styrning || {}).lage] || "Styrläge"}</span>` : ""}</div>
-          <div class="chip ${cur}"><ha-icon icon="${ACTION_ICON[cur] || ACTION_ICON.idle}"></ha-icon>${ACTION_TXT[cur] || "–"}</div>
+          ${this._headChip(st, cur)}
         </div>
         <div class="stats">
           ${this._ring(ringSoc)}
@@ -477,6 +477,30 @@ class BatteryPlannerCard extends HTMLElement {
 
   // Whether the inverter sleeps (standby, 0 W) or stays awake and draws power while the battery waits.
   // Read live from the inverter's sensors, rounded so the card only re-renders when the text changes.
+  /** Live battery power in kW (+ charging, − discharging) when the inverter's sensors are known. */
+  _liveBatteryKw(st) {
+    const ids = st && (st.attributes.styrning || {}).sensorer;
+    const bs = ids && this._hass.states[ids.batteri];
+    if (!bs || bs.state === "unknown" || bs.state === "unavailable") return null;
+    const w = parseFloat(bs.state);
+    return isNaN(w) ? null : w / 1000;
+  }
+
+  /** The chip at the top: what the real battery does now (with kW) when its power is known,
+   * otherwise what the plan says for this hour. */
+  _headChip(st, planned) {
+    // Only in control mode: in shadow mode the card is about the virtual battery
+    const kw = st && st.attributes.lage === "styr" ? this._liveBatteryKw(st) : null;
+    let act = planned, txt = ACTION_TXT[planned] || "–", title = "Vad planen säger för den här timmen";
+    if (kw !== null) {
+      act = kw > 0.05 ? "charge" : kw < -0.05 ? "discharge" : "idle";
+      const k = Math.abs(kw).toLocaleString("sv-SE", { maximumFractionDigits: 1, minimumFractionDigits: 1 });
+      txt = act === "idle" ? "Står still" : `${ACTION_TXT[act]} ${k} kW`;
+      title = `Vad batteriet gör just nu. Planen säger: ${(ACTION_TXT[planned] || "–").toLowerCase()}.`;
+    }
+    return `<div class="chip ${act}" title="${title}"><ha-icon icon="${ACTION_ICON[act] || ACTION_ICON.idle}"></ha-icon>${txt}</div>`;
+  }
+
   _sleepHtml() {
     const st = this._hass && this._config && this._hass.states[this._config.entity];
     const ids = st && (st.attributes.styrning || {}).sensorer;
@@ -491,7 +515,10 @@ class BatteryPlannerCard extends HTMLElement {
     const bw = this._num(ids.batteri) || 0;
     const aw = this._num(ids.ac) || 0;
     const pw = this._num(ids.sol) || 0;
-    if (Math.abs(bw) >= 50) return "";  // charging or discharging, the chip at the top says which
+    if (Math.abs(bw) >= 50) {
+      return chip("active", "mdi:flash", "Vaken",
+        `Batteriet ${bw > 0 ? "laddar" : "laddar ur"} ${(Math.abs(bw) / 1000).toFixed(1).replace(".", ",")} kW. Växelriktarens AC ${Math.round(aw / 10) * 10} W. Tryck för att öppna batteriets effekt.`, ids.batteri);
+    }
     const w = Math.round(Math.abs(aw) / 10) * 10;
     if (pw >= 50) {
       return chip("sun", "mdi:white-balance-sunny", "Vaken på solen",
@@ -782,6 +809,7 @@ class BatteryPlannerCard extends HTMLElement {
       .schip ha-icon { --mdc-icon-size:14px; }
       .schip.awake { background:rgba(245,165,36,0.14); color:${C.amber}; }
       .schip.off { background:rgba(123,216,143,0.14); color:${C.sell}; }
+      .schip.active { background:rgba(34,195,230,0.14); color:${C.cyan}; }
       .schip.sun { background:rgba(255,198,26,0.14); color:${C.sun}; }
       .chart { width:100%; height:auto; display:block; margin-top:4px; }
       .chartwrap { position:relative; }
