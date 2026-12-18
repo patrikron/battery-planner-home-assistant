@@ -125,7 +125,7 @@ Kortet `custom:battery-planner-fuse-card` visar strömmen per fas och dagens sä
 I stället för att gissa när varmvattenberedaren och bilen går planerar planeraren in dem:
 
 - **Varmvatten:** läser perioderna från din befintliga varmvattenplanerare (attributet `periods` med `s`, `e`, `kwh`). Varmvattenplaneraren bestämmer fortfarande, batteriplaneraren bara räknar med lasten.
-- **Elbil:** räknar behovet från laddnivå, målnivå och batteristorlek, och lägger laddningen i de billigaste timmarna före klar-tiden (standard 07:00) utan att gå över huvudsäkringen tillsammans med resten av huset. Är bilen inte inkopplad planeras ingen laddning.
+- **Elbil:** räknar behovet från laddnivå, målnivå och batteristorlek, och lägger laddningen i de billigaste timmarna före klar-tiden (standard 07:00) utan att gå över huvudsäkringen tillsammans med resten av huset. Är bilen inte inkopplad planeras ingen laddning. Laddar en annan app bilen (t.ex. Tibbers smartladdning), sätt fältet "Elbilens mål (%)" till samma mål som där; 0 betyder att målentiteten används. Börjar laddboxen ladda en timme som planen inte gav bilen (annan timme än planerat, eller Grid Rewards), planerar planeraren om direkt med bilen som last, så att batteriets nätladdning flyttas och ryms under säkringen.
 - Historiken för de två rensas bort ur grundprognosen, så de inte räknas dubbelt.
 
 I backtest mot verklig data sjönk prognosfelet från 64 % till cirka 25 % när varmvatten och bil planerades i stället för att ingå i den vanliga förbrukningsprofilen.

@@ -465,3 +465,37 @@ async def test_wakes_the_battery_when_a_hold_ends(hass):
     assert coord._command.priority == LOAD_FIRST
     if coord._wake_unsub:
         coord._wake_unsub()
+
+
+async def test_car_target_field_and_charging_outside_the_plan(hass):
+    entry, _svc = await _setup(hass, "av")
+    hass.states.async_set("sensor.car_soc", "60")
+    hass.states.async_set("sensor.car_target", "100")
+    hass.states.async_set("binary_sensor.car_plug", "unknown")      # often unknown in practice
+    hass.states.async_set("sensor.car_e", "100.0")
+    hass.config_entries.async_update_entry(entry, options={
+        **entry.data, "car_soc_entity": "sensor.car_soc", "car_target_entity": "sensor.car_target",
+        "car_plug_entity": "binary_sensor.car_plug", "car_energy_entity": "sensor.car_e", "car_target_pct": 70})
+    await hass.async_block_till_done()
+    coord = hass.data[DOMAIN][entry.entry_id]
+    now_h = dt_util.now().replace(minute=0, second=0, microsecond=0)
+    hist = {now_h - timedelta(hours=i): {"imp": 1.0, "exp": 0.0, "heat": 0.0, "out": None, "fire": None}
+            for i in range(1, 24 * 28)}
+    hist_patch = patch("custom_components.battery_planner.coordinator.BatteryPlannerCoordinator._history",
+                       return_value=hist)
+    with hist_patch:
+        await coord.async_refresh()
+    car = hass.states.get("sensor.batteriplanerare_plan").attributes["elbil"]
+    assert car["mal"] == 70 and car["inkopplad"] is False and car["planerat_kwh"] == 0
+
+    # The charger starts (another app chose this hour): plan again with the car as load
+    with patch.object(coord, "async_request_refresh") as refresh:
+        hass.states.async_set("sensor.car_e", "100.3")
+        await hass.async_block_till_done()
+    assert refresh.called
+    with hist_patch:
+        await coord.async_refresh()
+    car = hass.states.get("sensor.batteriplanerare_plan").attributes["elbil"]
+    assert car["inkopplad"] is True and car["laddar_nu_kw"] > 0
+    assert car["perioder"] and dt_util.parse_datetime(car["perioder"][0]["start"]) == now_h
+    assert car["behov_kwh"] == round(10 / 100 * 77.4 / 0.9, 1)

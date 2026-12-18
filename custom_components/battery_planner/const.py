@@ -2,7 +2,7 @@
 
 DOMAIN = "battery_planner"
 NAME = "Batteriplanerare"
-VERSION = "0.15.4"
+VERSION = "0.16.0"
 
 CONF_PRICE_ENTITY = "price_entity"
 CONF_SELL_ENTITY = "sell_entity"
@@ -32,6 +32,7 @@ CONF_VVB_ENERGY_ENTITY = "vvb_energy_entity"
 CONF_CAR_ENERGY_ENTITY = "car_energy_entity"
 CONF_CAR_SOC_ENTITY = "car_soc_entity"
 CONF_CAR_TARGET_ENTITY = "car_target_entity"
+CONF_CAR_TARGET_PCT = "car_target_pct"     # 0 = the target entity (another app, e.g. Tibber, may charge to less)
 CONF_CAR_PLUG_ENTITY = "car_plug_entity"
 CONF_CAR_CAPACITY = "car_capacity_kwh"
 CONF_CAR_POWER = "car_power_kw"
@@ -72,6 +73,7 @@ DEFAULTS = {
     CONF_FIRE_THRESHOLD: 40,
     CONF_CAR_CAPACITY: 77.4,
     CONF_CAR_POWER: 11.0,
+    CONF_CAR_TARGET_PCT: 0,
     CONF_CAR_READY_BY: "07:00:00",
     CONF_USE_SOLAR_FORECAST: True,
     CONF_MAX_SOC: 100,
@@ -106,5 +108,8 @@ STALE_IMBALANCE = 1.3    # least heaviest/average phase assumed when estimating 
 WAKE_VOLTAGE_V = 50.0    # battery voltage under this = disconnected in standby (APX: 23 V asleep, 74 V awake)
 WAKE_STALE_S = 180       # or its power has not reported for this long
 WAKE_MAX_S = 120         # "Använd batteriet" wakes it with Battery first for at most this long
+CAR_WINDOW_S = 600       # the car charges when its meter rose CAR_MIN_KWH within this window
+CAR_MIN_KWH = 0.1
+CAR_REPLAN_S = 600       # plan again for unplanned car charging at most this often
 WAKE_CHECK_S = 20        # and looks again this often
 STORAGE_VERSION = 1
