@@ -373,3 +373,54 @@ async def test_charge_cheap_button_fills_the_battery(hass):
     assert plan[-1]["soc_end"] >= bp.hi - 0.5                 # and kept
     assert coord._manual(Command(BATTERY_FIRST, "02:00", "05:00", charge_pct=30)).priority == BATTERY_FIRST
     assert coord.manual == "charge"                           # a planned charge does not end it
+
+
+async def test_use_wakes_a_sleeping_battery(hass):
+    entry, _svc = await _setup(hass, CONTROL_GRID_CHARGE)
+    hass.config_entries.async_update_entry(entry, options={**entry.data, "soc_entity": "sensor.soc"})
+    await hass.async_block_till_done()
+    coord = hass.data[DOMAIN][entry.entry_id]
+    hass.states.async_set("sensor.soc", "21")
+    volt = f"sensor.{P}_battery_voltage"
+    hass.states.async_set(volt, "23.1")           # disconnected in standby
+    hass.states.async_set(f"number.{P}_grid_first_discharge_rate", "100")
+    prio = f"select.{P}_work_mode_slot_1_priority"
+    hass.states.async_set(prio, "Load first", {"options": ["Load first", "Battery first", "Grid first"]})
+    hass.states.async_set(f"switch.{P}_work_mode_slot_1_enabled", "off")
+    hass.states.async_set(f"select.{P}_battery_first_grid_charge", "Disabled", {"options": ["Disabled", "Enabled"]})
+
+    # Asleep: a short Battery first with grid charge (1 %, stop 1 % over) wakes it
+    svc = _services(hass)
+    await coord.async_set_manual("use")
+    await hass.async_block_till_done()
+    calls = _calls(svc)
+    assert calls[prio] == "Battery first"
+    assert calls[f"select.{P}_battery_first_grid_charge"] == "Enabled"
+    assert calls[f"number.{P}_battery_first_charge_rate"] == 1
+    assert calls[f"number.{P}_battery_first_stop_charge"] == 22
+    assert coord.manual == "use"                  # the wake does not end the override
+
+    # Awake: back to Load first, the battery covers the house
+    hass.states.async_set(volt, "74.6")
+    hass.states.async_set(prio, "Battery first")
+    hass.states.async_set(f"switch.{P}_work_mode_slot_1_enabled", "on")
+    hass.states.async_set(f"select.{P}_battery_first_grid_charge", "Enabled")
+    svc = _services(hass)
+    await coord._async_control()
+    calls = _calls(svc)
+    assert calls[f"switch.{P}_work_mode_slot_1_enabled"] == "off"
+    assert calls[f"select.{P}_battery_first_grid_charge"] == "Disabled"
+    assert "wake_until" not in coord.state["control"]
+
+    # Still asleep after the time is up: give up for this press
+    hass.states.async_set(volt, "23.1")
+    coord.state["control"]["wake_until"] = (dt_util.now() - timedelta(seconds=1)).isoformat()
+    assert coord._manual(Command()).priority == LOAD_FIRST
+    assert coord.state["control"].get("wake_done") is True
+
+    # At the reserve there is nothing to wake it for
+    await coord.async_set_manual("use")
+    hass.states.async_set("sensor.soc", "10")
+    assert coord._manual(Command()).priority == LOAD_FIRST
+    if coord._wake_unsub:
+        coord._wake_unsub()

@@ -12,7 +12,7 @@ from homeassistant.components.recorder.statistics import statistics_during_perio
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.event import (
-    async_track_state_change_event, async_track_time_change, async_track_time_interval,
+    async_call_later, async_track_state_change_event, async_track_time_change, async_track_time_interval,
 )
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
@@ -30,6 +30,7 @@ from .const import (
     HIGH_SOC, HOLD_COST, CONF_SPARE_HEAT_KW, CONF_SPARE_BUFFER, SPARE_OFF_HOURS,
     CONF_SOC_ENTITY, CONF_BATT_IN_ENTITY, CONF_BATT_OUT_ENTITY,
     CONF_PHASE_ENTITIES, CONF_PHASE_MARGIN, GUARD_HOLD_S, GUARD_RECOVER_S, GUARD_STEP_PCT, PHASE_CHECK_S, PHASE_STALE_S, STALE_IMBALANCE,
+    WAKE_CHECK_S, WAKE_MAX_S, WAKE_STALE_S, WAKE_VOLTAGE_V,
     CONF_CONTROL_MODE, CONF_CONTROL_SLOT, CONF_INVERTER_PREFIX, CONF_CHARGE_FULL_KW, CONF_BATT_POWER_ENTITY,
     CONF_SLEEP_HOLD, CONF_SAVE_CHEAP,
 )
@@ -244,6 +245,9 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._unsub_stale:
             self._unsub_stale()
             self._unsub_stale = None
+        if getattr(self, "_wake_unsub", None):
+            self._wake_unsub()
+            self._wake_unsub = None
         if self._unsub_back:
             self._unsub_back()
             self._unsub_back = None
@@ -431,6 +435,8 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.state["control"]["manual"] = None
             self.state["control"].pop("manual_pct", None)
             return cmd
+        if m == "use" and (wake := self._wake_command()) is not None:
+            return wake
         if m == "stop":
             pct = self.state["control"].get("manual_pct")
             if pct is None:
@@ -438,11 +444,76 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return Command(hold_stop_pct=pct, reason=f"batteriet stoppat för hand (stopp {pct} %)")
         return Command(discharge_pct=100, reason="batteriet används för hand")
 
+    # ---------- waking a sleeping battery ----------
+    def _battery_asleep(self) -> bool:
+        """Is the battery in standby? A Growatt APX in deep standby reports about 23 V
+        (74 V when connected), and in standby its power stops reporting."""
+        prefix = str(self._opt(CONF_INVERTER_PREFIX) or "")
+        volt = self._float_state(f"sensor.{prefix}_battery_voltage") if prefix else None
+        if volt is not None and volt < WAKE_VOLTAGE_V:
+            return True
+        ent = self._opt(CONF_BATT_POWER_ENTITY) or (f"sensor.{prefix}_battery_power" if prefix else "")
+        st = self.hass.states.get(ent) if ent else None
+        if st is None:
+            return False   # nothing to tell from
+        if st.state in ("unknown", "unavailable"):
+            return True
+        seen = getattr(st, "last_reported", None) or st.last_updated
+        return (dt_util.utcnow() - seen).total_seconds() > WAKE_STALE_S
+
+    def _wake_command(self) -> Command | None:
+        """"Använd batteriet" on a sleeping battery: Load first does not wake it (verified 18 dec,
+        7 min), but Battery first with grid charge does, in under a minute, before it charges
+        anything. Hold that for at most WAKE_MAX_S, then go back to Load first."""
+        ctl = self.state["control"]
+        now = dt_util.now()
+        until = _parse_time(ctl.get("wake_until"))
+        soc = self._float_state(self._opt(CONF_SOC_ENTITY)) if self._opt(CONF_SOC_ENTITY) else None
+        above = soc is None or soc > float(self._opt(CONF_MIN_SOC)) + 1
+        if not above or not self._battery_asleep():
+            if until is not None:
+                ctl.pop("wake_until", None)
+            return None
+        if until is None:
+            if ctl.get("wake_done"):
+                return None   # tried once for this press
+            until = now + timedelta(seconds=WAKE_MAX_S)
+            ctl["wake_until"] = until.isoformat()
+            self._schedule_wake_check()
+        elif now >= until:
+            ctl.pop("wake_until", None)
+            ctl["wake_done"] = True
+            return None
+        else:
+            self._schedule_wake_check()
+        start = now.replace(minute=now.minute - now.minute % 15, second=0, microsecond=0)
+        end = start + timedelta(minutes=30)
+        return Command(
+            BATTERY_FIRST, start.strftime("%H:%M"), "23:59" if end.date() != start.date() else end.strftime("%H:%M"),
+            charge_pct=1, stop_pct=int(min(100, (soc or 0) + 1)), charge_kw=0.0,
+            reason="väcker batteriet (kort Battery first)",
+        )
+
+    def _schedule_wake_check(self) -> None:
+        if getattr(self, "_wake_unsub", None):
+            return
+
+        async def _check(_now) -> None:
+            self._wake_unsub = None
+            await self._async_control()
+            if self.data is not None:
+                self.data["control"] = self._control_summary()
+                self.async_update_listeners()
+
+        self._wake_unsub = async_call_later(self.hass, WAKE_CHECK_S, _check)
+
     async def async_set_manual(self, value: str | None) -> None:
         if not self.controlling:
             return   # shadow mode never touches the inverter
         self.state["control"]["manual"] = value
         self.state["control"].pop("manual_pct", None)
+        self.state["control"].pop("wake_until", None)
+        self.state["control"].pop("wake_done", None)
         if value == "stop":
             soc = self._float_state(self._opt(CONF_SOC_ENTITY)) if self._opt(CONF_SOC_ENTITY) else None
             if soc is not None:
