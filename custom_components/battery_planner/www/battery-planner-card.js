@@ -426,7 +426,7 @@ class BatteryPlannerCard extends HTMLElement {
     if (stop.state === "on") {
       return `<button class="ctrl on" data-toggle="${c.stop_entity}" aria-pressed="true" title="Batteriet står still tills du trycker igen eller nästa nätladdning. Tryck för att följa planen.">
           <ha-icon icon="mdi:battery-off-outline"></ha-icon>Batteriet stoppat · följ planen</button>
-        <button class="ctrl" data-toggle="${c.use_entity}" title="Batteriet täcker huset igen">
+        <button class="ctrl" data-toggle="${c.use_entity}" title="Batteriet täcker huset igen. Efter ett stopp kan växelriktaren låta batteriet vila upp till cirka 3 timmar innan det börjar.">
           <ha-icon icon="mdi:battery-arrow-down-outline"></ha-icon>Använd batteriet</button>`;
     }
     if (use.state === "on") {
