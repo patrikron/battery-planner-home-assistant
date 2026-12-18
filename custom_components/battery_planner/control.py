@@ -200,7 +200,10 @@ class InverterControl:
         if cmd.priority == LOAD_FIRST:
             out.append((own["enabled"], "off"))
             out.append((self.grid_charge_id, "Disabled"))
-            if self.mode == CONTROL_FULL:
+            if cmd.discharge_pct is not None:
+                # Manual stop (0 %) or use (100 %) from the card
+                out.append((self.discharge_rate_id, cmd.discharge_pct))
+            elif self.mode == CONTROL_FULL or self.store.get("paused"):
                 # The discharge rate also limits Load first: 0 % (from holding) would stop the
                 # battery from covering the house
                 out.append((self.discharge_rate_id, LOAD_FIRST_DISCHARGE_PCT))
@@ -223,8 +226,12 @@ class InverterControl:
         return out
 
     def release_steps(self) -> list[tuple[str, Any]]:
-        """Hand the inverter back: the planner's slot off and grid charge off."""
-        return [(self.slot_ids(self.slot)["enabled"], "off"), (self.grid_charge_id, "Disabled")]
+        """Hand the inverter back: the planner's slot off and grid charge off (and the
+        discharge rate back to 100 % if a manual stop set it to 0)."""
+        out = [(self.slot_ids(self.slot)["enabled"], "off"), (self.grid_charge_id, "Disabled")]
+        if self.store.get("paused"):
+            out.append((self.discharge_rate_id, LOAD_FIRST_DISCHARGE_PCT))
+        return out
 
     # ---------- writing ----------
     async def async_apply(self, cmd: Command) -> list[str]:
@@ -232,6 +239,9 @@ class InverterControl:
         written = await self._run(self.steps(cmd))
         if cmd.priority != LOAD_FIRST:
             self.store["owned"] = True
+        elif self.error is None:
+            # A manual stop leaves 0 % behind; remember it so it is set back when the stop ends
+            self.store["paused"] = cmd.discharge_pct == 0
         return written
 
     async def async_set_rate(self, pct: int) -> list[str]:
@@ -243,6 +253,7 @@ class InverterControl:
         written = await self._run(self.release_steps())
         if self.error is None:
             self.store["owned"] = False
+            self.store["paused"] = False
         return written
 
     async def _run(self, steps: list[tuple[str, Any]]) -> list[str]:
@@ -305,6 +316,7 @@ class InverterControl:
             rate_pct = None
         return {
             "slot": self.slot,
+            "for_hand": self.store.get("manual"),
             "urladdning_pct": rate_pct,
             "fel": self.error,
             "andra_aktiva_slottar": others,

@@ -32,7 +32,7 @@ from .const import (
     CONF_SLEEP_HOLD,
 )
 from .control import (
-    BATTERY_FIRST, CONTROL_MODES, CONTROL_OFF, GRID_FIRST, SLEEP_HOLD_MIN_H, Command, InverterControl, plan_command,
+    BATTERY_FIRST, CONTROL_MODES, CONTROL_OFF, GRID_FIRST, MIN_GRID_KWH, SLEEP_HOLD_MIN_H, Command, InverterControl, plan_command,
 )
 from .loads import car_need_kwh, next_ready_by, schedule_car, spans, vvb_schedule
 from .forecast import (
@@ -40,7 +40,7 @@ from .forecast import (
     hours_since_fire, learn_fire_factors, typical_fire_hours, update_correction,
 )
 from .optimizer import (
-    BatteryParams, HourPlan, PlanResult, apply_hour, expected_saving, hour_idle, optimize, sell_hour, spare_energy,
+    BatteryParams, HourPlan, PlanResult, apply_hour, expected_saving, hour_idle, manual_hour, optimize, sell_hour, spare_energy,
     stock_step, without_battery,
 )
 from .phase_guard import PhaseGuard, imbalance_factors, kw_to_phase_a, phase_a_to_kw, room_kwh
@@ -325,9 +325,41 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if self.control.store.get("owned"):
                 await self.control.async_release()
             return
+        cmd = self._manual(cmd)
+        self._command = cmd
         if cmd.priority == BATTERY_FIRST:
             cmd = replace(cmd, charge_pct=self._charge_pct(cmd))  # self._command keeps the plan's rate
         await self.control.async_apply(cmd)
+
+    # ---------- "Stoppa batteriet" / "Använd batteriet" ----------
+    @property
+    def manual(self) -> str | None:
+        """'stop' or 'use' while a button in the card overrides the plan, else None."""
+        return self.state.get("control", {}).get("manual") if self.controlling else None
+
+    def _manual(self, cmd: Command) -> Command:
+        """Stop: Load first with discharge rate 0 % (the battery stands still and the inverter
+        can sleep). Use: Load first with 100 % (the battery covers the house). A planned grid
+        charge ends the override, so the new energy is used as the plan says."""
+        m = self.manual
+        if m is None:
+            return cmd
+        if cmd.priority == BATTERY_FIRST:
+            self.state["control"]["manual"] = None
+            return cmd
+        if m == "stop":
+            return Command(discharge_pct=0, reason="batteriet stoppat för hand")
+        return Command(discharge_pct=100, reason="batteriet används för hand")
+
+    async def async_set_manual(self, value: str | None) -> None:
+        if not self.controlling:
+            return   # shadow mode never touches the inverter
+        self.state["control"]["manual"] = value
+        self.state.pop("sleep_hold", None)
+        await self._save()
+        await self.async_refresh()   # plans the current hour as the button says, then writes it
+        if not self.last_update_success:
+            await self._async_control()
 
     def _sleep_hold(self, cmd: Command) -> Command:
         """Hold the battery with Load first and the on-grid stop level just under the state of
@@ -660,10 +692,26 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         soc_now = soc_virtual = float(self.state["soc"])  # the booking follows the virtual battery
         if self.controlling and (real := self.real_soc_kwh()) is not None:
             soc_now = real  # control mode plans from the real battery
-        if self.sell_now_active and horizon:
-            # "Sälj nu": this hour sells, the rest of the horizon is planned from what is left
-            share = float(self.state["sell_now"].get("share", 1.0))
-            first = sell_hour(soc_now, price[0], sell[0], load[0], surplus[0], bp, share)
+        manual = self.manual if horizon else None
+        result = None
+        if manual:
+            # A planned grid charge ends "Stoppa"/"Använd batteriet", so the new energy is used as planned
+            result = await self.hass.async_add_executor_job(
+                optimize, price, sell, load, surplus, room, soc_now, bp
+            )
+            if result.hours and result.hours[0].grid_charge >= MIN_GRID_KWH:
+                self.state["control"]["manual"] = None
+                manual = None
+            else:
+                result = None
+        if result is None and (manual or (self.sell_now_active and horizon)):
+            # "Sälj nu" sells this hour, and "Stoppa"/"Använd batteriet" decide it by hand;
+            # the rest of the horizon is planned from what is left
+            if manual:
+                first = manual_hour(soc_now, price[0], sell[0], load[0], surplus[0], bp, manual == "use")
+            else:
+                share = float(self.state["sell_now"].get("share", 1.0))
+                first = sell_hour(soc_now, price[0], sell[0], load[0], surplus[0], bp, share)
             rest = await self.hass.async_add_executor_job(
                 optimize, price[1:], sell[1:], load[1:], surplus[1:], room[1:], first.soc_end, bp
             )
@@ -671,8 +719,9 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 hp.index = k
             result = PlanResult([first, *rest.hours], first.cost + rest.total_cost,
                                 first.cost_without + rest.total_cost_without)
-            bp = replace(bp, allow_export=True)  # so the expected saving counts the sale
-        else:
+            if not manual:
+                bp = replace(bp, allow_export=True)  # so the expected saving counts the sale
+        elif result is None:
             result = await self.hass.async_add_executor_job(
                 optimize, price, sell, load, surplus, room, soc_now, bp
             )
