@@ -494,7 +494,7 @@ class BatteryPlannerCard extends HTMLElement {
         <span class="when"><span class="day">${dayLabel(s.from, now)}</span>${hh(s.from)}–${hh(s.to)}</span>
         <span class="amt"><b>${kwh(tot)} kWh</b>${src.join("")}</span>
         <span class="price">${avg}</span>
-        <span class="after" title="Energi i batteriet efteråt">→ ${kwh(s.soc)} kWh</span>
+        <span class="after" title="Energi i batteriet när blocket slutar">kvar ${kwh(s.soc)} kWh</span>
       </div>`;
     }).join("");
     const g = all.reduce((a, s) => a + s.grid, 0), sol = all.reduce((a, s) => a + s.sol, 0), cost = all.reduce((a, s) => a + s.cost, 0);
@@ -546,7 +546,7 @@ class BatteryPlannerCard extends HTMLElement {
         <span class="when">${hh(s.from)}–${hh(s.to)}</span>
         <span class="amt"><i class="dot ${KIND_CLS[s.kind]}"></i>${KIND_TXT[s.kind]}</span>
         <span class="price">${kwh(s.kwh)} kWh${s.kind === "grid" ? ` · ca ${fmtKr(s.cost)}` : ""}</span>
-        <span class="after" title="Energi i batteriet efteråt">→ ${kwh(s.soc)} kWh</span>
+        <span class="after" title="Energi i batteriet när blocket slutar">kvar ${kwh(s.soc)} kWh</span>
       </div>`).join("");
     const sum = (k) => sp.filter((s) => s.kind === k).reduce((a, s) => a + s.kwh, 0);
     const parts = [];
