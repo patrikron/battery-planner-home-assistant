@@ -309,3 +309,28 @@ async def test_plans_again_when_an_inverter_entity_comes_back(hass):
     hass.states.async_set(stop, "10")     # MQTT is back
     await hass.async_block_till_done()
     assert hass.states.get("sensor.batteriplanerare_plan").attributes["styrning"]["fel"] is None
+
+
+async def test_manual_stop_uses_the_on_grid_stop_level(hass):
+    entry, _svc = await _setup(hass, CONTROL_GRID_CHARGE)
+    hass.config_entries.async_update_entry(entry, options={**entry.data, "soc_entity": "sensor.soc"})
+    await hass.async_block_till_done()
+    coord = hass.data[DOMAIN][entry.entry_id]
+    hass.states.async_set("sensor.soc", "37")
+    hass.states.async_set(f"number.{P}_grid_first_discharge_rate", "100")
+    on_grid = f"number.{P}_grid_first_stop_discharge_on_grid"
+    svc = _services(hass)
+    await coord.async_set_manual("stop")
+    await hass.async_block_till_done()
+    calls = _calls(svc)
+    assert calls[on_grid] == 36                                    # stops 1 % under, inverter can sleep
+    assert f"number.{P}_grid_first_discharge_rate" not in calls    # the rate stays at 100 %
+    hass.states.async_set("sensor.soc", "36")
+    hass.states.async_set(on_grid, "36")
+    assert coord._manual(Command()).hold_stop_pct == 36            # fixed while stopped
+
+    # Back to the plan: the stop level goes back to the reserve
+    svc = _services(hass)
+    await coord.async_set_manual(None)
+    await hass.async_block_till_done()
+    assert _calls(svc)[on_grid] == 10

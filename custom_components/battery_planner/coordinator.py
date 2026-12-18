@@ -362,23 +362,35 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return self.state.get("control", {}).get("manual") if self.controlling else None
 
     def _manual(self, cmd: Command) -> Command:
-        """Stop: Load first with discharge rate 0 % (the battery stands still and the inverter
-        can sleep). Use: Load first with 100 % (the battery covers the house). A planned grid
-        charge ends the override, so the new energy is used as the plan says."""
+        """Stop: Load first with the on-grid stop level 1 % under the state of charge when the
+        button was pressed, so the battery stops there and the inverter can fall asleep (with
+        discharge rate 0 % it stood still but stayed awake). Without a real state of charge it
+        falls back to 0 %. Use: Load first with 100 % (the battery covers the house). A planned
+        grid charge ends the override, so the new energy is used as the plan says."""
         m = self.manual
         if m is None:
             return cmd
         if cmd.priority == BATTERY_FIRST:
             self.state["control"]["manual"] = None
+            self.state["control"].pop("manual_pct", None)
             return cmd
         if m == "stop":
-            return Command(discharge_pct=0, reason="batteriet stoppat för hand")
+            pct = self.state["control"].get("manual_pct")
+            if pct is None:
+                return Command(discharge_pct=0, reason="batteriet stoppat för hand")
+            return Command(hold_stop_pct=pct, reason=f"batteriet stoppat för hand (stopp {pct} %)")
         return Command(discharge_pct=100, reason="batteriet används för hand")
 
     async def async_set_manual(self, value: str | None) -> None:
         if not self.controlling:
             return   # shadow mode never touches the inverter
         self.state["control"]["manual"] = value
+        self.state["control"].pop("manual_pct", None)
+        if value == "stop":
+            soc = self._float_state(self._opt(CONF_SOC_ENTITY)) if self._opt(CONF_SOC_ENTITY) else None
+            if soc is not None:
+                # Fixed for the whole stop, otherwise it would follow the state of charge down
+                self.state["control"]["manual_pct"] = max(int(round(float(self._opt(CONF_MIN_SOC)))), int(soc) - 1)
         self.state.pop("sleep_hold", None)
         await self._save()
         await self.async_refresh()   # plans the current hour as the button says, then writes it
