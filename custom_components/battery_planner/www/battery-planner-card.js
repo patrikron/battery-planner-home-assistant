@@ -17,7 +17,7 @@
  * type: custom:battery-planner-health-card     solprognosens källa och batteriets slitage
  * entity: sensor.batteriplanerare_plan   (valfri, standard)
  */
-const CARD_VERSION = "0.15.0";
+const CARD_VERSION = "0.15.1";
 
 const C = {
   bg: "var(--ha-card-background, var(--card-background-color, #14161b))",
@@ -1001,7 +1001,12 @@ class BatteryPlannerInsightsCard extends HTMLElement {
     const hist = Object.values(g.dagar || {});
     const sum = (k) => hist.reduce((s, x) => s + (x[k] || 0), 0);
     const lage = g.lage === "skugga" ? " (skuggläge, inget skrivs)" : "";
-    return `<div class="sub">Ström per fas${lage} · streck = ${g.mal_a} A</div>
+    const src = g.matning === "nat"
+      ? `<div class="sub warn">Fasmätningen har stannat. Skyddet räknar på växelriktarens näteffekt i stället.</div>`
+      : g.matning === "ingen"
+        ? `<div class="sub warn">Ingen mätning: fasmätningen och växelriktaren har stannat, så laddningen trappas ner.</div>`
+        : "";
+    return `${src}<div class="sub">Ström per fas${lage} · streck = ${g.mal_a} A</div>
       <div class="scen">${bars}</div>
       <div class="foot" style="margin-top:8px">
         <span>Utrymme nu <b>${g.utrymme_kw ?? "–"} kW</b></span>
@@ -1035,6 +1040,7 @@ class BatteryPlannerInsightsCard extends HTMLElement {
       .note { margin-top:10px; font-size:0.85em; color:${C.muted}; }
       .note b { color:${C.text}; }
       .sub { margin:16px 0 4px; font-size:0.8em; color:${C.muted}; text-transform:none; }
+      .sub.warn { color:${C.amber}; }
       .chart { width:100%; height:auto; display:block; }
       .chart .ax { font-size:11px; fill:${C.muted}; }
       .legend { display:flex; gap:14px; font-size:0.75em; color:${C.muted}; margin-top:4px; }

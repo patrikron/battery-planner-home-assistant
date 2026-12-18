@@ -118,6 +118,8 @@ Nya entiteter:
 
 Kortet `custom:battery-planner-fuse-card` visar strömmen per fas och dagens sänkningar.
 
+- **Om fasmätningen stannar** (en Tibber Pulse som tappar anslutningen) i mer än 90 sekunder räknar skyddet i stället på växelriktarens totala näteffekt, delad på tre faser och gånger hur ojämnt faserna brukar vara belastade (minst 1,3). Finns inte heller den, antas faserna vara fulla och laddningen trappas ner. Säkringskortet visar när reservmätningen används.
+
 ## Varmvatten och elbil (valfritt)
 
 I stället för att gissa när varmvattenberedaren och bilen går planerar planeraren in dem:
