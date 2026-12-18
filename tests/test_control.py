@@ -259,7 +259,9 @@ async def test_manual_stop_and_use_buttons(hass):
     await hass.async_block_till_done()
     assert _calls(svc)[rate] == 0
     assert hass.states.get(stop).state == "on" and hass.states.get(use).state == "off"
-    assert hass.states.get("sensor.batteriplanerare_plan").attributes["styrning"]["for_hand"] == "stop"
+    plan = hass.states.get("sensor.batteriplanerare_plan").attributes
+    assert plan["styrning"]["for_hand"] == "stop"
+    assert plan["plan"][0]["to_load"] == 0          # the plan knows the battery stands still this hour
 
     # Back to the plan: the rate the stop left behind is set back to 100 %
     hass.states.async_set(rate, "0")
@@ -283,3 +285,14 @@ async def test_manual_buttons_do_nothing_in_shadow_mode(hass):
     st = hass.states.get("switch.batteriplanerare_stoppa_batteriet")
     assert st.state == "unavailable"
     assert _calls(svc) == {}
+
+
+def test_manual_hour_stop_and_use():
+    from custom_components.battery_planner.optimizer import BatteryParams, manual_hour
+    bp = BatteryParams(capacity_kwh=30, min_soc=0.1, max_charge_kw=5, max_discharge_kw=5)
+    stop = manual_hour(12.0, 1.5, 0.5, 2.0, 0.0, bp, use=False)
+    assert stop.to_load == 0 and stop.soc_end == 12.0 and stop.action == "idle"
+    sun = manual_hour(12.0, 1.5, 0.5, 0.0, 1.0, bp, use=False)
+    assert sun.solar_charge == 1.0 and sun.soc_end > 12.0      # the sun may still charge it
+    use = manual_hour(12.0, 1.5, 0.5, 2.0, 0.0, bp, use=True)
+    assert use.to_load == 2.0 and use.soc_end < 12.0 and use.cost < use.cost_without

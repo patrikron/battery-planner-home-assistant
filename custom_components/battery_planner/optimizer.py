@@ -257,6 +257,25 @@ def sell_hour(soc: float, price: float, sell: float, load: float, surplus: float
     return HourPlan(0, soc, end, 0.0, 0.0, to_load, to_grid, cost, base)
 
 
+def manual_hour(soc: float, price: float, sell: float, load: float, surplus: float, bp: BatteryParams,
+                use: bool) -> HourPlan:
+    """The current hour while a button in the card overrides the plan.
+
+    Stop (``use`` False): the battery delivers nothing, solar surplus may still charge it.
+    Use: Load first, the battery covers the house down to the reserve, surplus charges it.
+    """
+    base = load * price - surplus * sell
+    if use:
+        to_load = min(load, bp.max_discharge_kw, max(0.0, (soc - bp.lo) * bp.eff_discharge))
+        end = soc - to_load / bp.eff_discharge
+    else:
+        to_load, end = 0.0, soc
+    solar = min(surplus, bp.max_charge_kw, max(0.0, (bp.hi - end) / bp.eff_charge))
+    end += solar * bp.eff_charge
+    cost = base - to_load * price + solar * sell + to_load * bp.wear_cost + hour_idle(price, bp, soc, end)
+    return HourPlan(0, soc, end, 0.0, solar, to_load, 0.0, cost, base, load_first=True)
+
+
 def apply_hour(planned: HourPlan, soc: float, price: float, sell: float, load: float, surplus: float,
                grid_room: float, bp: BatteryParams):
     """Simulate one real hour: follow the planned action as far as reality allows.
