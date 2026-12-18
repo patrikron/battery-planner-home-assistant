@@ -20,7 +20,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     c = hass.data[DOMAIN][entry.entry_id]
     async_add_entities([AllowExportSwitch(c), SellNowSwitch(c),
                         ManualSwitch(c, "stop", "battery_stop", "Stoppa batteriet", "mdi:battery-off-outline"),
-                        ManualSwitch(c, "use", "battery_use", "Använd batteriet", "mdi:battery-arrow-down-outline")])
+                        ManualSwitch(c, "use", "battery_use", "Använd batteriet", "mdi:battery-arrow-down-outline"),
+                        ManualSwitch(c, "charge", "battery_charge_cheap", "Ladda billigt", "mdi:battery-charging-high")])
 
 
 class AllowExportSwitch(_Entity, SwitchEntity):
@@ -72,7 +73,9 @@ class ManualSwitch(_Entity, SwitchEntity):
     """Override the plan by hand until switched off or until the next planned grid charge.
 
     Stop: the battery stands still (discharge rate 0 %) and the inverter can fall asleep.
-    Use: the battery covers the house (Load first, 100 %). Only one of them is on at a time.
+    Use: the battery covers the house (Load first, 100 %). Charge ("Ladda billigt"): the plan fills
+    the battery in the cheapest known hours and keeps the energy; it ends when the battery is full.
+    Only one of them is on at a time.
     """
 
     def __init__(self, c, value: str, key: str, name: str, icon: str):

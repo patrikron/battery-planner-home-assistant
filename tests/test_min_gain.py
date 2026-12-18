@@ -33,3 +33,15 @@ def test_no_limit_changes_nothing():
     price, sell, load, surplus, room = _day(0.6)
     a = optimize(price, sell, load, surplus, room, 3.0, _bp())
     assert a.grid_gain is None and not a.grid_skipped
+
+
+def test_saved_value_keeps_cheap_energy_for_later():
+    from custom_components.battery_planner.optimizer import awake, saved_value
+    bp = _bp(hold_sleeps=True)
+    assert not awake(15.0, 15.0, bp) and awake(15.0, 14.0, bp)
+    # flat prices: nothing to gain today, but energy is worth 2 kr later
+    price, sell, load, surplus, room = [1.0] * 24, [0.3] * 24, [1.0] * 24, [0.0] * 24, [11.0] * 24
+    keep = optimize(price, sell, load, surplus, room, 3.0, bp, terminal_value=saved_value(2.0, bp))
+    assert keep.hours[-1].soc_end > 20
+    plain = optimize(price, sell, load, surplus, room, 3.0, _bp())
+    assert plain.hours[-1].soc_end < 5

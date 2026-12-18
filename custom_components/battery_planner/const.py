@@ -2,7 +2,7 @@
 
 DOMAIN = "battery_planner"
 NAME = "Batteriplanerare"
-VERSION = "0.14.0"
+VERSION = "0.15.0"
 
 CONF_PRICE_ENTITY = "price_entity"
 CONF_SELL_ENTITY = "sell_entity"
@@ -53,6 +53,7 @@ CONF_CHARGE_FULL_KW = "charge_full_kw"
 CONF_BATT_POWER_ENTITY = "battery_power_entity"
 CONF_SLEEP_HOLD = "sleep_hold"
 CONF_MIN_GRID_GAIN = "min_grid_gain_kr"
+CONF_SAVE_CHEAP = "save_cheap"
 
 MODE_SHADOW = "shadow"          # plans and simulates, controls nothing
 MODES = [MODE_SHADOW]
@@ -86,6 +87,7 @@ DEFAULTS = {
     CONF_CHARGE_FULL_KW: 0.0,
     CONF_SLEEP_HOLD: False,
     CONF_MIN_GRID_GAIN: 0.0,
+    CONF_SAVE_CHEAP: False,
 }
 
 HISTORY_DAYS = 29
