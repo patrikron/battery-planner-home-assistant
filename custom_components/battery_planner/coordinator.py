@@ -94,6 +94,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._unsub = async_track_time_change(hass, self._on_new_hour, minute=1, second=30)
         self._spare_on = False
         self._unsub_phase = None
+        self._unsub_back = None
         self._imbalance: dict[int, float] = {}
         self._guard_pushed: datetime | None = None
         self.guard: PhaseGuard | None = None
@@ -234,6 +235,29 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._unsub_phase:
             self._unsub_phase()
             self._unsub_phase = None
+        if self._unsub_back:
+            self._unsub_back()
+            self._unsub_back = None
+
+    # ---------- entities that come back ----------
+    @callback
+    def async_start_watching_sources(self) -> None:
+        """Plan again as soon as the real battery or an inverter entity comes back after being
+        unavailable (e.g. while MQTT starts after a restart), instead of waiting up to 15 min
+        with no real state of charge and a write error in the card."""
+        ids = [e for e in [self._opt(CONF_SOC_ENTITY)] if e]
+        if self.control is not None and self.controlling:
+            ids += [self.control.discharge_rate_id, *self.control.stop_discharge_ids, self.control.grid_charge_id]
+        if not ids or self._unsub_back:
+            return
+        self._unsub_back = async_track_state_change_event(self.hass, ids, self._on_source_change)
+
+    @callback
+    def _on_source_change(self, event) -> None:
+        old, new = event.data.get("old_state"), event.data.get("new_state")
+        bad = (None, "unknown", "unavailable")
+        if (old.state if old else None) in bad and (new.state if new else None) not in bad:
+            self.hass.async_create_task(self.async_request_refresh())
 
     # ---------- fuse protection ----------
     @callback
