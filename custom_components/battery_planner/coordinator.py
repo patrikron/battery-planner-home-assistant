@@ -411,6 +411,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 await self.control.async_release()
             return
         cmd = self._manual(cmd)
+        cmd = self._wake_after_hold(cmd)
         self._command = cmd
         if cmd.priority == BATTERY_FIRST:
             cmd = replace(cmd, charge_pct=self._charge_pct(cmd))  # self._command keeps the plan's rate
@@ -493,6 +494,38 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             charge_pct=1, stop_pct=int(min(100, (soc or 0) + 1)), charge_kw=0.0,
             reason="väcker batteriet (kort Battery first)",
         )
+
+    def _wake_after_hold(self, cmd: Command) -> Command:
+        """When a hold ends (stop button, "Spara billig el", sleep hold) the stop level goes back
+        to the reserve, but a battery in standby does not wake from that. If the plan wants the
+        battery to cover the house now, wake it the same way as "Använd batteriet"."""
+        ctl = self.state["control"]
+        held = cmd.hold_stop_pct is not None
+        if ctl.get("held") and not held and cmd.priority != BATTERY_FIRST:
+            ctl["wake_after_hold"] = True
+            ctl.pop("wake_done", None)
+            ctl.pop("wake_until", None)
+        ctl["held"] = held
+        if held or cmd.priority == BATTERY_FIRST or not ctl.get("wake_after_hold"):
+            ctl.pop("wake_after_hold", None)
+            return cmd
+        if self.manual is None and not self._plan_uses_battery_now():
+            ctl.pop("wake_after_hold", None)
+            return cmd
+        wake = self._wake_command()
+        if wake is not None:
+            return wake
+        if "wake_until" not in ctl:
+            ctl.pop("wake_after_hold", None)   # awake, at the reserve, or tried
+        return cmd
+
+    def _plan_uses_battery_now(self) -> bool:
+        now = dt_util.now()
+        for r in self.state.get("plan") or []:
+            t = dt_util.parse_datetime(str(r.get("start")))
+            if t is not None and t <= now < t + timedelta(hours=1):
+                return float(r.get("to_load", 0) or 0) + float(r.get("to_grid", 0) or 0) > 0.05
+        return False
 
     def _schedule_wake_check(self) -> None:
         if getattr(self, "_wake_unsub", None):

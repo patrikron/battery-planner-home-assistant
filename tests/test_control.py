@@ -424,3 +424,44 @@ async def test_use_wakes_a_sleeping_battery(hass):
     assert coord._manual(Command()).priority == LOAD_FIRST
     if coord._wake_unsub:
         coord._wake_unsub()
+
+
+async def test_wakes_the_battery_when_a_hold_ends(hass):
+    entry, _svc = await _setup(hass, CONTROL_GRID_CHARGE)
+    hass.config_entries.async_update_entry(entry, options={**entry.data, "soc_entity": "sensor.soc"})
+    await hass.async_block_till_done()
+    coord = hass.data[DOMAIN][entry.entry_id]
+    hass.states.async_set("sensor.soc", "40")
+    hass.states.async_set(f"number.{P}_grid_first_discharge_rate", "100")
+    prio = f"select.{P}_work_mode_slot_1_priority"
+    hass.states.async_set(prio, "Load first", {"options": ["Load first", "Battery first", "Grid first"]})
+    hass.states.async_set(f"switch.{P}_work_mode_slot_1_enabled", "off")
+    hass.states.async_set(f"select.{P}_battery_first_grid_charge", "Disabled", {"options": ["Disabled", "Enabled"]})
+
+    await coord.async_set_manual("stop")           # held at 39 %
+    await hass.async_block_till_done()
+    assert coord.state["control"]["held"] is True
+    hass.states.async_set(f"sensor.{P}_battery_voltage", "23.1")   # fell asleep
+
+    # The hold ends while the plan wants the battery to cover the house: wake it
+    start = dt_util.now().replace(minute=0, second=0, microsecond=0)
+    coord.state["plan"] = [{"start": start.isoformat(), "grid_charge": 0.0, "solar_charge": 0.0,
+                            "to_load": 1.2, "to_grid": 0.0, "load": 1.2, "soc_end": 10.0, "action": "discharge"}]
+    svc = _services(hass)
+    coord.state["control"]["manual"] = None        # (a refresh would plan again over this plan)
+    await coord._async_control()
+    assert _calls(svc)[prio] == "Battery first"
+
+    # Awake: Load first, nothing more to wake
+    hass.states.async_set(f"sensor.{P}_battery_voltage", "74.6")
+    await coord._async_control()
+    assert coord._command.priority == LOAD_FIRST and "wake_after_hold" not in coord.state["control"]
+
+    # A hold that ends while the plan keeps the battery idle does not wake it
+    coord.state["control"]["held"] = True
+    hass.states.async_set(f"sensor.{P}_battery_voltage", "23.1")
+    coord.state["plan"][0]["to_load"] = 0.0
+    await coord._async_control()
+    assert coord._command.priority == LOAD_FIRST
+    if coord._wake_unsub:
+        coord._wake_unsub()
