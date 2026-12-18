@@ -36,6 +36,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     coordinator.async_start_phase_guard()
+    coordinator.async_start_watching_sources()
     entry.async_on_unload(entry.add_update_listener(_async_reload))
     return True
 

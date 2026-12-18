@@ -296,3 +296,16 @@ def test_manual_hour_stop_and_use():
     assert sun.solar_charge == 1.0 and sun.soc_end > 12.0      # the sun may still charge it
     use = manual_hour(12.0, 1.5, 0.5, 2.0, 0.0, bp, use=True)
     assert use.to_load == 2.0 and use.soc_end < 12.0 and use.cost < use.cost_without
+
+
+async def test_plans_again_when_an_inverter_entity_comes_back(hass):
+    entry, _svc = await _setup(hass, CONTROL_GRID_CHARGE)
+    stop = f"number.{P}_grid_first_stop_discharge"
+    hass.states.async_set(stop, "unavailable")
+    coord = hass.data[DOMAIN][entry.entry_id]
+    await coord.async_refresh()
+    await hass.async_block_till_done()
+    assert "saknas" in hass.states.get("sensor.batteriplanerare_plan").attributes["styrning"]["fel"]
+    hass.states.async_set(stop, "10")     # MQTT is back
+    await hass.async_block_till_done()
+    assert hass.states.get("sensor.batteriplanerare_plan").attributes["styrning"]["fel"] is None
