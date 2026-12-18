@@ -2,7 +2,7 @@
 
 DOMAIN = "battery_planner"
 NAME = "Batteriplanerare"
-VERSION = "0.15.2"
+VERSION = "0.15.3"
 
 CONF_PRICE_ENTITY = "price_entity"
 CONF_SELL_ENTITY = "sell_entity"
@@ -103,4 +103,8 @@ GUARD_STEP_PCT = 10      # charge limit steps
 PHASE_STALE_S = 90       # phase sensors silent this long count as stopped
 PHASE_CHECK_S = 30       # how often to check for that
 STALE_IMBALANCE = 1.3    # least heaviest/average phase assumed when estimating from total grid power
+WAKE_VOLTAGE_V = 50.0    # battery voltage under this = disconnected in standby (APX: 23 V asleep, 74 V awake)
+WAKE_STALE_S = 180       # or its power has not reported for this long
+WAKE_MAX_S = 120         # "Använd batteriet" wakes it with Battery first for at most this long
+WAKE_CHECK_S = 20        # and looks again this often
 STORAGE_VERSION = 1
