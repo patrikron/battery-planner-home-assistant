@@ -334,3 +334,42 @@ async def test_manual_stop_uses_the_on_grid_stop_level(hass):
     await coord.async_set_manual(None)
     await hass.async_block_till_done()
     assert _calls(svc)[on_grid] == 10
+
+
+async def test_save_cheap_holds_kept_energy_in_every_mode(hass):
+    from datetime import timedelta
+    from homeassistant.util import dt as dt_util
+    entry, _svc = await _setup(hass, CONTROL_GRID_CHARGE)
+    hass.config_entries.async_update_entry(entry, options={**entry.data, "save_cheap": True, "soc_entity": "sensor.soc",
+                                                           "capacity_kwh": 30, "min_soc_pct": 10})
+    await hass.async_block_till_done()
+    coord = hass.data[DOMAIN][entry.entry_id]
+    hass.states.async_set("sensor.soc", "60")
+    h0 = dt_util.now().replace(minute=0, second=0, microsecond=0)
+
+    def row(k, action, soc, load=1.0):
+        return {"start": (h0 + timedelta(hours=k)).isoformat(), "action": action, "soc_end": soc, "load": load}
+
+    coord.state["plan"] = [row(0, "idle", 18), row(1, "idle", 18), row(2, "idle", 18), row(3, "discharge", 15)]
+    held = coord._save_hold(Command(reason="ingen nätladdning"))
+    assert held.priority == LOAD_FIRST and held.hold_stop_pct == 59
+    hass.states.async_set("sensor.soc", "55")
+    assert coord._save_hold(Command()).hold_stop_pct == 59        # fixed for the block
+    coord.state["plan"] = [row(0, "discharge", 15), row(1, "idle", 15)]
+    assert coord._save_hold(Command()).hold_stop_pct is None      # the plan uses the energy now
+    coord.state["plan"] = [row(0, "idle", 18), row(1, "discharge", 15)]
+    assert coord._save_hold(Command()).hold_stop_pct is None      # one hour: not worth sleeping
+
+
+async def test_charge_cheap_button_fills_the_battery(hass):
+    entry, _svc = await _setup(hass, CONTROL_GRID_CHARGE)
+    coord = hass.data[DOMAIN][entry.entry_id]
+    await coord.async_set_manual("charge")
+    await hass.async_block_till_done()
+    assert hass.states.get("switch.batteriplanerare_ladda_billigt").state == "on"
+    plan = hass.states.get("sensor.batteriplanerare_plan").attributes["plan"]
+    bp = coord.params
+    assert max(r["soc_end"] for r in plan) >= bp.hi - 0.5    # filled in the cheapest hours
+    assert plan[-1]["soc_end"] >= bp.hi - 0.5                 # and kept
+    assert coord._manual(Command(BATTERY_FIRST, "02:00", "05:00", charge_pct=30)).priority == BATTERY_FIRST
+    assert coord.manual == "charge"                           # a planned charge does not end it

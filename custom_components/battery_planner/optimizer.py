@@ -36,6 +36,7 @@ class BatteryParams:
     high_soc: float = 0.8          # fraction above which standing charge is discouraged
     hold_cost: float = 0.0         # kr per kWh and hour kept above high_soc (not part of reported cost)
     idle_kw: float = 0.0           # the battery system's own consumption, drawn every hour it is awake
+    hold_sleeps: bool = False      # a battery held above the reserve sleeps (stop level), so holding costs no idle
     min_grid_gain: float = 0.0     # kr the grid charging in a plan must gain, otherwise the plan charges only from the sun
 
     @property
@@ -106,7 +107,10 @@ def awake(soc_start: float, soc_end: float, bp: BatteryParams) -> bool:
     An inverter left in Load first with the battery empty at the reserve goes to sleep and
     draws nothing (a Growatt MID-XH after about 45 minutes), so such an hour has no idle cost.
     """
-    return abs(soc_end - soc_start) > 1e-6 or soc_start > bp.lo + 1e-6
+    if abs(soc_end - soc_start) > 1e-6:
+        return True
+    # Held above the reserve with the on-grid stop level ("Spara billig el"), the inverter sleeps too
+    return soc_start > bp.lo + 1e-6 and not bp.hold_sleeps
 
 
 def idle_cost(price: float, bp: BatteryParams, share: float = 1.0) -> float:
@@ -161,6 +165,18 @@ def _transition(a: float, b: float, h: int, price, sell, load, surplus, grid_roo
     return base + hour_idle(p, bp, a, b), (0.0, 0.0, 0.0, 0.0)
 
 
+def default_terminal_value(price, bp: BatteryParams) -> float:
+    """Cautious value (kr/kWh) of energy left when the known prices end: the lower quartile."""
+    sp = sorted(price)
+    return sp[len(sp) // 4] * bp.eff_discharge * 0.9 if sp else 0.0
+
+
+def saved_value(typical_price: float, bp: BatteryParams) -> float:
+    """Value (kr/kWh stored) of energy kept for later ("Spara billig el"): it will replace a purchase
+    at the typical price, minus the discharge loss and the wear."""
+    return max(0.0, (typical_price - bp.wear_cost) * bp.eff_discharge)
+
+
 def optimize(price, sell, load, surplus, grid_room, soc0: float, bp: BatteryParams,
              terminal_value: float | None = None, export_cap=None) -> PlanResult:
     """Return the cost-minimising plan for the horizon.
@@ -183,8 +199,7 @@ def optimize(price, sell, load, surplus, grid_room, soc0: float, bp: BatteryPara
         levels.append(hi)
     soc0 = min(max(soc0, lo), hi)
     if terminal_value is None:
-        sp = sorted(price)
-        terminal_value = sp[len(sp) // 4] * bp.eff_discharge * 0.9
+        terminal_value = default_terminal_value(price, bp)
     if bp.min_grid_gain > 0:
         return _with_min_gain(price, sell, load, surplus, grid_room, soc0, bp, terminal_value, export_cap)
     if export_cap is None and bp.allow_export and bp.sell_buffer > 0:

@@ -29,10 +29,10 @@ from .const import (
     CONF_SOC_ENTITY, CONF_BATT_IN_ENTITY, CONF_BATT_OUT_ENTITY,
     CONF_PHASE_ENTITIES, CONF_PHASE_MARGIN, GUARD_HOLD_S, GUARD_RECOVER_S, GUARD_STEP_PCT,
     CONF_CONTROL_MODE, CONF_CONTROL_SLOT, CONF_INVERTER_PREFIX, CONF_CHARGE_FULL_KW, CONF_BATT_POWER_ENTITY,
-    CONF_SLEEP_HOLD,
+    CONF_SLEEP_HOLD, CONF_SAVE_CHEAP,
 )
 from .control import (
-    BATTERY_FIRST, CONTROL_MODES, CONTROL_OFF, GRID_FIRST, MIN_GRID_KWH, SLEEP_HOLD_MIN_H, Command, InverterControl, plan_command,
+    BATTERY_FIRST, CONTROL_MODES, CONTROL_OFF, GRID_FIRST, LOAD_FIRST, MIN_GRID_KWH, SLEEP_HOLD_MIN_H, Command, InverterControl, plan_command,
 )
 from .loads import car_need_kwh, next_ready_by, schedule_car, spans, vvb_schedule
 from .forecast import (
@@ -40,7 +40,7 @@ from .forecast import (
     hours_since_fire, learn_fire_factors, typical_fire_hours, update_correction,
 )
 from .optimizer import (
-    BatteryParams, HourPlan, PlanResult, apply_hour, expected_saving, hour_idle, manual_hour, optimize, sell_hour, spare_energy,
+    BatteryParams, HourPlan, PlanResult, apply_hour, default_terminal_value, expected_saving, saved_value, hour_idle, manual_hour, optimize, sell_hour, spare_energy,
     stock_step, without_battery,
 )
 from .phase_guard import PhaseGuard, imbalance_factors, kw_to_phase_a, phase_a_to_kw, room_kwh
@@ -123,6 +123,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             wear_cost=float(self._opt(CONF_WEAR_COST)),
             idle_kw=float(self._opt(CONF_IDLE_W) or 0) / 1000,
             min_grid_gain=float(self._opt(CONF_MIN_GRID_GAIN) or 0),
+            hold_sleeps=bool(self._opt(CONF_SAVE_CHEAP)),
             allow_export=bool(self._opt(CONF_ALLOW_EXPORT)),
             sell_margin=float(self._opt(CONF_SELL_MARGIN)),
             sell_buffer=float(self._opt(CONF_SELL_BUFFER)) / 100,
@@ -342,6 +343,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         cmd = self._make_command(plan_ok)
         if self.control_mode == "hela_dygnet":
             cmd = self._sleep_hold(cmd)
+        cmd = self._save_hold(cmd)
         self._command = cmd
         if self.control is None:
             return
@@ -369,8 +371,8 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         falls back to 0 %. Use: Load first with 100 % (the battery covers the house). A planned
         grid charge ends the override, so the new energy is used as the plan says."""
         m = self.manual
-        if m is None:
-            return cmd
+        if m is None or m == "charge":
+            return cmd   # "Ladda billigt" is part of the plan
         if cmd.priority == BATTERY_FIRST:
             self.state["control"]["manual"] = None
             self.state["control"].pop("manual_pct", None)
@@ -425,6 +427,79 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             pct = int(soc) - 1
             self.state["sleep_hold"] = {"key": key, "pct": pct}
         return Command(hold_stop_pct=pct, reason=f"sparar batteriet i viloläge (stopp {pct} %)")
+
+    # ---------- "Spara billig el till senare" ----------
+    def _typical_price(self) -> float | None:
+        """Median buy price in the daytime (06–22) over the last two weeks of booked hours."""
+        vals = []
+        for h in self.state.get("hours", [])[-14 * 24:]:
+            t = dt_util.parse_datetime(str(h.get("start")))
+            if t is not None and 6 <= dt_util.as_local(t).hour < 22 and h.get("price") is not None:
+                vals.append(float(h["price"]))
+        if len(vals) < 24:
+            return None
+        vals.sort()
+        return vals[len(vals) // 2]
+
+    def _terminal_value(self, price: list[float], bp: BatteryParams, fill: bool = False) -> float:
+        """What energy left when the known prices end is worth (kr/kWh stored).
+
+        Normally a cautious low price, so the plan never keeps energy on a guess. With "Spara
+        billig el" it is the typical daytime price of the last two weeks, so cheap hours are
+        used to fill the battery and the energy is kept for a dearer day. "Ladda billigt" values
+        it above every known price, so the plan fills the battery in the cheapest hours."""
+        tv = default_terminal_value(price, bp)
+        if fill and price:
+            return max(price) * 2 + 1
+        if self._opt(CONF_SAVE_CHEAP) and (typ := self._typical_price()) is not None:
+            tv = max(tv, saved_value(typ, bp))
+        return tv
+
+    def _save_hold(self, cmd: Command) -> Command:
+        """With "Spara billig el", hold the energy the plan keeps for later with Load first and the
+        on-grid stop level just under the state of charge, so the battery does not cover the house
+        and the inverter can sleep. Applies in every control mode, for blocks of at least 2 h."""
+        plain = cmd.priority == LOAD_FIRST and cmd.hold_stop_pct is None and cmd.discharge_pct is None
+        hold_0 = cmd.priority == GRID_FIRST and cmd.discharge_pct == 0   # "hela dygnet" holds with 0 %
+        if not ((self._opt(CONF_SAVE_CHEAP) or self.manual == "charge") and (plain or hold_0)):
+            self.state.pop("save_hold", None)
+            return cmd
+        bp = self.params
+        now = dt_util.now()
+        rows = []
+        for r in self.state.get("plan") or []:
+            t = dt_util.parse_datetime(str(r.get("start")))
+            if t is not None and t + timedelta(hours=1) > now:
+                rows.append((t, r))
+
+        def holds(r) -> bool:
+            # Battery above the reserve, standing still, while the house buys power
+            return (r.get("action") == "idle" and float(r.get("soc_end", 0)) > bp.lo + 0.2
+                    and float(r.get("load", 0)) > 0.05)
+
+        n = 0
+        for _t, r in rows:
+            if not holds(r):
+                break
+            n += 1
+        if n == 0:
+            self.state.pop("save_hold", None)
+            return cmd
+        key = (rows[0][0] + timedelta(hours=n)).isoformat()
+        held = self.state.get("save_hold")
+        if held and held.get("key") == key:
+            pct = held["pct"]
+        elif n < SLEEP_HOLD_MIN_H:
+            self.state.pop("save_hold", None)
+            return cmd
+        else:
+            soc = self._float_state(self._opt(CONF_SOC_ENTITY)) if self._opt(CONF_SOC_ENTITY) else None
+            reserve = float(self._opt(CONF_MIN_SOC))
+            if soc is None or soc - 1 <= reserve:
+                return cmd
+            pct = int(soc) - 1
+            self.state["save_hold"] = {"key": key, "pct": pct}
+        return Command(hold_stop_pct=pct, reason=f"sparar billig el till senare (stopp {pct} %)")
 
     def _control_summary(self) -> dict[str, Any]:
         cmd = self._command
@@ -738,17 +813,28 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self.controlling and (real := self.real_soc_kwh()) is not None:
             soc_now = real  # control mode plans from the real battery
         manual = self.manual if horizon else None
+        if manual == "charge" and soc_now >= bp.hi - 2 * bp.step_kwh:
+            self.state["control"]["manual"] = None   # "Ladda billigt" is done when the battery is full
+            manual = None
+        tv = self._terminal_value(price, bp, manual == "charge")
         result = None
-        if manual:
+        if manual == "charge":
+            # The plan fills the battery in the cheapest known hours and keeps the energy
+            result = await self.hass.async_add_executor_job(
+                optimize, price, sell, load, surplus, room, soc_now, bp, tv
+            )
+        if manual and manual != "charge":
             # A planned grid charge ends "Stoppa"/"Använd batteriet", so the new energy is used as planned
             result = await self.hass.async_add_executor_job(
-                optimize, price, sell, load, surplus, room, soc_now, bp
+                optimize, price, sell, load, surplus, room, soc_now, bp, tv
             )
             if result.hours and result.hours[0].grid_charge >= MIN_GRID_KWH:
                 self.state["control"]["manual"] = None
                 manual = None
             else:
                 result = None
+        if manual == "charge":
+            manual = None   # planned above; not an hour decided by hand
         if result is None and (manual or (self.sell_now_active and horizon)):
             # "Sälj nu" sells this hour, and "Stoppa"/"Använd batteriet" decide it by hand;
             # the rest of the horizon is planned from what is left
@@ -758,7 +844,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 share = float(self.state["sell_now"].get("share", 1.0))
                 first = sell_hour(soc_now, price[0], sell[0], load[0], surplus[0], bp, share)
             rest = await self.hass.async_add_executor_job(
-                optimize, price[1:], sell[1:], load[1:], surplus[1:], room[1:], first.soc_end, bp
+                optimize, price[1:], sell[1:], load[1:], surplus[1:], room[1:], first.soc_end, bp, tv
             )
             for k, hp in enumerate(rest.hours, start=1):
                 hp.index = k
@@ -768,7 +854,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 bp = replace(bp, allow_export=True)  # so the expected saving counts the sale
         elif result is None:
             result = await self.hass.async_add_executor_job(
-                optimize, price, sell, load, surplus, room, soc_now, bp
+                optimize, price, sell, load, surplus, room, soc_now, bp, tv
             )
         self.state["plan"] = [
             {

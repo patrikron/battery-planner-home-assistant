@@ -11,6 +11,7 @@
  *   sell_now_entity: switch.batteriplanerare_salj_nu
  *   stop_entity: switch.batteriplanerare_stoppa_batteriet   (styrläget: "Stoppa batteriet")
  *   use_entity: switch.batteriplanerare_anvand_batteriet    (styrläget: "Använd batteriet")
+ *   charge_entity: switch.batteriplanerare_ladda_billigt    (styrläget: "Ladda billigt")
  * type: custom:battery-planner-insights-card   scenarier, besparing per dag, prognos mot utfall
  * type: custom:battery-planner-fuse-card       säkringsskydd per fas
  * type: custom:battery-planner-health-card     solprognosens källa och batteriets slitage
@@ -175,6 +176,7 @@ class BatteryPlannerCard extends HTMLElement {
       sell_now_entity: "switch.batteriplanerare_salj_nu",
       stop_entity: "switch.batteriplanerare_stoppa_batteriet",
       use_entity: "switch.batteriplanerare_anvand_batteriet",
+      charge_entity: "switch.batteriplanerare_ladda_billigt",
       ...config,
     };
     if (!this.shadowRoot) {
@@ -247,7 +249,7 @@ class BatteryPlannerCard extends HTMLElement {
     this._hass = hass;
     const c = this._config || {};
     const sig = [c.entity, c.soc_entity, c.soc_kwh_entity, c.today_entity, c.month_entity, c.error_entity,
-      c.export_entity, c.sell_now_entity, c.stop_entity, c.use_entity]
+      c.export_entity, c.sell_now_entity, c.stop_entity, c.use_entity, c.charge_entity]
       .map((id) => (hass.states[id] ? hass.states[id].last_updated : "")).join("|") + "|" + this._sleepHtml();
     if (sig === this._sig) return;
     this._sig = sig;
@@ -413,6 +415,22 @@ class BatteryPlannerCard extends HTMLElement {
    * start using it. Each button only shows when it would change something; an active one
    * is highlighted, and a tap on it hands control back to the plan. */
   _manualButtons() {
+    return this._chargeButton() + this._stopUseButtons();
+  }
+
+  /** "Ladda billigt": fill the battery in the cheapest known hours and keep the energy. */
+  _chargeButton() {
+    const c = this._config;
+    const ch = this._hass.states[c.charge_entity];
+    if (!ch || ch.state === "unavailable") return "";
+    return ch.state === "on"
+      ? `<button class="ctrl on" data-toggle="${c.charge_entity}" aria-pressed="true" title="Batteriet fylls de billigaste timmarna och elen sparas. Slutar av sig själv när batteriet är fullt. Tryck för att avbryta.">
+          <ha-icon icon="mdi:battery-charging-high"></ha-icon>Laddar billigt · avbryt</button>`
+      : `<button class="ctrl" data-toggle="${c.charge_entity}" title="Fyll batteriet de billigaste kända timmarna, även om planen inte tycker att det lönar sig, och spara elen">
+          <ha-icon icon="mdi:battery-charging-high"></ha-icon>Ladda billigt</button>`;
+  }
+
+  _stopUseButtons() {
     const c = this._config;
     const stop = this._hass.states[c.stop_entity];
     const use = this._hass.states[c.use_entity];
