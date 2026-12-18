@@ -77,6 +77,8 @@ class PlanSensor(_Base):
             "salj_nu": self.data.get("sell_now", False),
             "riktig_laddniva": self.data.get("real_soc_pct"),
             "riktig_besparing_idag": self.data.get("real_saving_today"),
+            "riktig_energi_kwh": self.data.get("real_soc_kwh"),
+            "riktig_besparing_manad": self.data.get("real_saving_month"),
             "korrigering": self.data.get("correction"),
             "lage": "styr" if self.coordinator.controlling else "skugga",
             "styrning": self.data.get("control", {}),

@@ -14,7 +14,7 @@
  * type: custom:battery-planner-health-card     solprognosens källa och batteriets slitage
  * entity: sensor.batteriplanerare_plan   (valfri, standard)
  */
-const CARD_VERSION = "0.12.0";
+const CARD_VERSION = "0.12.1";
 
 const C = {
   bg: "var(--ha-card-background, var(--card-background-color, #14161b))",
@@ -301,6 +301,17 @@ class BatteryPlannerCard extends HTMLElement {
     const shadow = st.attributes.lage === "skugga";
     const realSoc = st.attributes.riktig_laddniva;
     const realSaving = st.attributes.riktig_besparing_idag;
+    // In control mode the real battery is the one that matters: show it first, the virtual one below
+    const ctrl = st.attributes.lage === "styr" && realSoc !== undefined && realSoc !== null;
+    const realKwh = st.attributes.riktig_energi_kwh;
+    const realMonth = st.attributes.riktig_besparing_manad;
+    const ringSoc = ctrl ? realSoc : soc;
+    const shownKwh = ctrl && realKwh !== undefined && realKwh !== null ? realKwh : socKwh;
+    const todayShown = ctrl && realSaving !== undefined && realSaving !== null ? realSaving : today;
+    const monthShown = ctrl && realMonth !== undefined && realMonth !== null ? realMonth : month;
+    const subSoc = ctrl
+      ? (soc !== null ? `<div class="fc" title="Planerarens virtuella batteri, som bokföringen följer">virtuellt ${Math.round(soc)} %</div>` : "")
+      : (realSoc !== undefined && realSoc !== null ? `<div class="fc" title="Laddnivån i det riktiga batteriet. Planen räknar på det virtuella i skuggläget.">riktigt ${Math.round(realSoc)} %${realSaving !== undefined && realSaving !== null ? ` · sparat ${fmtKr(realSaving)}` : ""}</div>` : "");
     const heat = st.attributes.uppvarmning || {};
     const car = st.attributes.elbil || {};
     const vvb = st.attributes.varmvatten || {};
@@ -314,10 +325,10 @@ class BatteryPlannerCard extends HTMLElement {
           <div class="chip ${cur}"><ha-icon icon="${ACTION_ICON[cur] || ACTION_ICON.idle}"></ha-icon>${ACTION_TXT[cur] || "–"}</div>
         </div>
         <div class="stats">
-          ${this._ring(soc)}
-          <div class="kv"><div class="k">I batteriet</div><div class="v">${socKwh !== null ? socKwh.toLocaleString("sv-SE", { maximumFractionDigits: 1 }) + " kWh" : "–"}</div>${realSoc !== undefined && realSoc !== null ? `<div class="fc" title="Laddnivån i det riktiga batteriet. Planen räknar på det virtuella i skuggläget.">riktigt ${Math.round(realSoc)} %${realSaving !== undefined && realSaving !== null ? ` · sparat ${fmtKr(realSaving)}` : ""}</div>` : ""}</div>
-          <div class="kv"><div class="k">Sparat idag</div><div class="v accent">${fmtKr(today)}</div>${todayFc !== undefined && todayFc !== null ? `<div class="fc" title="Sparat hittills plus det planen räknar med under resten av dagen">beräknat ${fmtKr(todayFc)}</div>` : ""}</div>
-          <div class="kv"><div class="k">Denna månad</div><div class="v">${fmtKr(month)}</div></div>
+          ${this._ring(ringSoc)}
+          <div class="kv"><div class="k">I batteriet</div><div class="v">${shownKwh !== null ? shownKwh.toLocaleString("sv-SE", { maximumFractionDigits: 1 }) + " kWh" : "–"}</div>${subSoc}</div>
+          <div class="kv"><div class="k">Sparat idag</div><div class="v accent" title="${ctrl ? "Vad det riktiga batteriet sparade: elmätaren mot huset utan batteri" : "Det virtuella batteriets besparing"}">${fmtKr(todayShown)}</div>${todayFc !== undefined && todayFc !== null ? `<div class="fc" title="Sparat hittills plus det planen räknar med under resten av dagen">beräknat ${fmtKr(todayFc)}</div>` : ""}</div>
+          <div class="kv"><div class="k">Denna månad</div><div class="v">${fmtKr(monthShown)}</div></div>
         </div>
         <div class="tabs" role="tablist">
           <button role="tab" data-view="next" class="${view === "next" ? "on" : ""}" aria-selected="${view === "next"}">Närmaste dygnet</button>
