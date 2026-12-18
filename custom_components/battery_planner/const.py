@@ -2,7 +2,7 @@
 
 DOMAIN = "battery_planner"
 NAME = "Batteriplanerare"
-VERSION = "0.15.0"
+VERSION = "0.15.1"
 
 CONF_PRICE_ENTITY = "price_entity"
 CONF_SELL_ENTITY = "sell_entity"
@@ -100,4 +100,7 @@ SPARE_OFF_HOURS = 0.5    # "Element får köra" stays on until the spare covers 
 GUARD_HOLD_S = 45        # a phase must be over the target this long before the limit goes down
 GUARD_RECOVER_S = 180    # and have room this long before it goes up again
 GUARD_STEP_PCT = 10      # charge limit steps
+PHASE_STALE_S = 90       # phase sensors silent this long count as stopped
+PHASE_CHECK_S = 30       # how often to check for that
+STALE_IMBALANCE = 1.3    # least heaviest/average phase assumed when estimating from total grid power
 STORAGE_VERSION = 1

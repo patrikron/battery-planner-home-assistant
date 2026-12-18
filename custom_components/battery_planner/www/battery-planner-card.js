@@ -17,7 +17,7 @@
  * type: custom:battery-planner-health-card     solprognosens källa och batteriets slitage
  * entity: sensor.batteriplanerare_plan   (valfri, standard)
  */
-const CARD_VERSION = "0.15.0";
+const CARD_VERSION = "0.15.1";
 
 const C = {
   bg: "var(--ha-card-background, var(--card-background-color, #14161b))",
@@ -225,6 +225,12 @@ class BatteryPlannerCard extends HTMLElement {
           if (this._hass) this._hass.callService("switch", "toggle", { entity_id: tg.dataset.toggle });
           return;
         }
+        const info = e.target.closest && e.target.closest("[data-info]");
+        if (info) {
+          // Open the sensor's own dialog, as a tile card does
+          this.dispatchEvent(new CustomEvent("hass-more-info", { detail: { entityId: info.dataset.info }, bubbles: true, composed: true }));
+          return;
+        }
         const more = e.target.closest && e.target.closest("[data-more]");
         if (more) {
           this._open = !this._open;
@@ -250,7 +256,7 @@ class BatteryPlannerCard extends HTMLElement {
     const c = this._config || {};
     const sig = [c.entity, c.soc_entity, c.soc_kwh_entity, c.today_entity, c.month_entity, c.error_entity,
       c.export_entity, c.sell_now_entity, c.stop_entity, c.use_entity, c.charge_entity]
-      .map((id) => (hass.states[id] ? hass.states[id].last_updated : "")).join("|") + "|" + this._sleepHtml();
+      .map((id) => (hass.states[id] ? hass.states[id].last_updated : "")).join("|") + "|" + this._sleepHtml() + "|" + this._liveRate((hass.states[c.entity] || { attributes: {} }).attributes.styrning);
     if (sig === this._sig) return;
     this._sig = sig;
     this._render();
@@ -430,6 +436,12 @@ class BatteryPlannerCard extends HTMLElement {
           <ha-icon icon="mdi:battery-charging-high"></ha-icon>Ladda billigt</button>`;
   }
 
+  /** The discharge rate, live from the inverter when the attribute names it. */
+  _liveRate(s) {
+    const live = s && s.sensorer ? this._num(s.sensorer.urladdning) : null;
+    return live !== null ? live : (s ? s.urladdning_pct ?? null : null);
+  }
+
   _stopUseButtons() {
     const c = this._config;
     const stop = this._hass.states[c.stop_entity];
@@ -439,8 +451,10 @@ class BatteryPlannerCard extends HTMLElement {
     const s = (st && st.attributes.styrning) || {};
     const n = s.nu || {};
     const charging = n.priority === "Battery first";
-    // The battery covers the house in Load first unless the discharge rate is 0 %
-    const used = !charging && (n.priority === "Grid first" ? (n.discharge_pct || 0) > 0 : (s.urladdning_pct ?? 100) > 0);
+    // The battery covers the house in Load first unless the discharge rate is 0 %. Read the rate
+    // live: the attribute is only refreshed with the plan, so it lagged after a write.
+    const rate = this._liveRate(s) ?? 100;
+    const used = !charging && (n.priority === "Grid first" ? (n.discharge_pct || 0) > 0 : rate > 0);
     if (stop.state === "on") {
       return `<button class="ctrl on" data-toggle="${c.stop_entity}" aria-pressed="true" title="Batteriet står still tills du trycker igen eller nästa nätladdning. Tryck för att följa planen.">
           <ha-icon icon="mdi:battery-off-outline"></ha-icon>Batteriet stoppat · följ planen</button>
@@ -461,7 +475,6 @@ class BatteryPlannerCard extends HTMLElement {
           <ha-icon icon="mdi:battery-arrow-down-outline"></ha-icon>Använd batteriet</button>`;
   }
 
-  /** What the control mode wants from the inverter now, any error and the last write. */
   // Whether the inverter sleeps (standby, 0 W) or stays awake and draws power while the battery waits.
   // Read live from the inverter's sensors, rounded so the card only re-renders when the text changes.
   _sleepHtml() {
@@ -469,21 +482,30 @@ class BatteryPlannerCard extends HTMLElement {
     const ids = st && (st.attributes.styrning || {}).sensorer;
     if (!ids || !this._hass.states[ids.ac]) return "";
     const bs = this._hass.states[ids.batteri];
-    const div = (cls, txt, title) => `<div class="fc sleep ${cls}" title="${title}">${txt}</div>`;
+    const chip = (cls, icon, txt, title, id) =>
+      `<span class="schip ${cls}" data-info="${id}" title="${title}"><ha-icon icon="${icon}"></ha-icon>${txt}</span>`;
     if (!bs || bs.state === "unknown" || bs.state === "unavailable") {
-      return div("off", "Standby (batteriet i djupvila)", "Batteriet rapporterar ingen effekt: BMS:en sover och drar inget");
+      return chip("off", "mdi:sleep", "Djupvila",
+        "Batteriet rapporterar ingen effekt: BMS:en sover och drar inget. Tryck för att öppna batteriets effekt.", ids.batteri);
     }
     const bw = this._num(ids.batteri) || 0;
     const aw = this._num(ids.ac) || 0;
     const pw = this._num(ids.sol) || 0;
-    if (Math.abs(bw) >= 50) return "";  // charging or discharging, the chip says which
-    if (pw >= 50) return div("sun", "Vaken på solen", "Växelriktaren går på solen; batteriet står still");
-    if (Math.abs(aw) < 30) return div("off", "Standby · 0 W", "Växelriktaren sover och drar inget från nätet");
-    const draw = Math.round(Math.abs(aw) / 10) * 10;
-    return div("awake", `Vaken utan att arbeta · drar ${draw} W`,
-      "Batteriet står still men växelriktaren är vaken och drar ström från nätet. Den somnar ungefär 45 min efter att batteriet nått reserven eller stoppnivån.");
+    if (Math.abs(bw) >= 50) return "";  // charging or discharging, the chip at the top says which
+    const w = Math.round(Math.abs(aw) / 10) * 10;
+    if (pw >= 50) {
+      return chip("sun", "mdi:white-balance-sunny", "Vaken på solen",
+        `Växelriktaren går på solen (${Math.round(pw)} W); batteriet står still. Tryck för att öppna växelriktarens AC-effekt.`, ids.ac);
+    }
+    if (Math.abs(aw) < 30) {
+      return chip("off", "mdi:power-sleep", "Standby",
+        `Växelriktaren sover och drar inget från nätet (${Math.round(aw)} W). Tryck för att öppna växelriktarens AC-effekt.`, ids.ac);
+    }
+    return chip("awake", "mdi:flash-outline", "Vaken",
+      `Batteriet står still men växelriktaren är vaken och drar ${w} W från nätet. Den somnar ungefär 45 min efter att batteriet nått reserven eller stoppnivån. Tryck för att öppna växelriktarens AC-effekt.`, ids.ac);
   }
 
+  /** What the control mode wants from the inverter now, any error and the last write. */
   _inverter(s) {
     if (!s || !s.nu) return "";
     const n = s.nu;
@@ -504,7 +526,7 @@ class BatteryPlannerCard extends HTMLElement {
       <div class="why">${n.reason || ""}${writes ? lastTxt : ""}</div></div>
     </div>
     ${s.fel ? `<div class="inv err"><ha-icon icon="mdi:alert-circle-outline"></ha-icon><div>Kunde inte skriva till växelriktaren: ${s.fel}</div></div>` : ""}
-    ${n.priority === "Load first" && n.hold_stop_pct == null && s.urladdning_pct === 0 && s.for_hand !== "stop" ? `<div class="inv warn"><ha-icon icon="mdi:alert-outline"></ha-icon><div>Urladdningstakten är 0 %. Då täcker batteriet inte huset i Load first heller.</div></div>` : ""}
+    ${n.priority === "Load first" && n.hold_stop_pct == null && this._liveRate(s) === 0 && s.for_hand !== "stop" ? `<div class="inv warn"><ha-icon icon="mdi:alert-outline"></ha-icon><div>Urladdningstakten är 0 %. Då täcker batteriet inte huset i Load first heller.</div></div>` : ""}
     ${writes && others.length ? `<div class="inv warn"><ha-icon icon="mdi:alert-outline"></ha-icon><div>Slot ${others.join(", ")} är också på. Nätladdning och stoppnivåer gäller för alla slottar.</div></div>` : ""}`;
   }
 
@@ -755,8 +777,12 @@ class BatteryPlannerCard extends HTMLElement {
       .kv .v { font-size:1.15em; font-weight:600; }
       .kv .v.accent { color:${C.amber}; }
       .kv .fc { font-size:0.75em; color:${C.muted}; font-variant-numeric:tabular-nums; }
-      .kv .fc.sleep.awake { color:${C.amber}; }
-      .kv .fc.sleep.off { color:${C.sell}; }
+      .schip { display:inline-flex; align-items:center; gap:4px; margin-top:4px; padding:1px 8px 1px 6px; border-radius:999px;
+        font-size:0.72em; cursor:pointer; background:rgba(127,127,127,0.14); color:${C.muted}; }
+      .schip ha-icon { --mdc-icon-size:14px; }
+      .schip.awake { background:rgba(245,165,36,0.14); color:${C.amber}; }
+      .schip.off { background:rgba(123,216,143,0.14); color:${C.sell}; }
+      .schip.sun { background:rgba(255,198,26,0.14); color:${C.sun}; }
       .chart { width:100%; height:auto; display:block; margin-top:4px; }
       .chartwrap { position:relative; }
       .chart .hit { fill:transparent; cursor:pointer; }
@@ -1001,7 +1027,12 @@ class BatteryPlannerInsightsCard extends HTMLElement {
     const hist = Object.values(g.dagar || {});
     const sum = (k) => hist.reduce((s, x) => s + (x[k] || 0), 0);
     const lage = g.lage === "skugga" ? " (skuggläge, inget skrivs)" : "";
-    return `<div class="sub">Ström per fas${lage} · streck = ${g.mal_a} A</div>
+    const src = g.matning === "nat"
+      ? `<div class="sub warn">Fasmätningen har stannat. Skyddet räknar på växelriktarens näteffekt i stället.</div>`
+      : g.matning === "ingen"
+        ? `<div class="sub warn">Ingen mätning: fasmätningen och växelriktaren har stannat, så laddningen trappas ner.</div>`
+        : "";
+    return `${src}<div class="sub">Ström per fas${lage} · streck = ${g.mal_a} A</div>
       <div class="scen">${bars}</div>
       <div class="foot" style="margin-top:8px">
         <span>Utrymme nu <b>${g.utrymme_kw ?? "–"} kW</b></span>
@@ -1035,6 +1066,7 @@ class BatteryPlannerInsightsCard extends HTMLElement {
       .note { margin-top:10px; font-size:0.85em; color:${C.muted}; }
       .note b { color:${C.text}; }
       .sub { margin:16px 0 4px; font-size:0.8em; color:${C.muted}; text-transform:none; }
+      .sub.warn { color:${C.amber}; }
       .chart { width:100%; height:auto; display:block; }
       .chart .ax { font-size:11px; fill:${C.muted}; }
       .legend { display:flex; gap:14px; font-size:0.75em; color:${C.muted}; margin-top:4px; }

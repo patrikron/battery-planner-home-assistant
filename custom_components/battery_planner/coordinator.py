@@ -11,7 +11,9 @@ from homeassistant.components.recorder import get_instance
 from homeassistant.components.recorder.statistics import statistics_during_period
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.event import async_track_state_change_event, async_track_time_change
+from homeassistant.helpers.event import (
+    async_track_state_change_event, async_track_time_change, async_track_time_interval,
+)
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
@@ -27,7 +29,7 @@ from .const import (
     CONF_PV_ENTITY, CONF_USE_SOLAR_FORECAST, CONF_MAX_SOC, CONF_BATTERY_PRICE, CONF_LIFETIME_MWH,
     HIGH_SOC, HOLD_COST, CONF_SPARE_HEAT_KW, CONF_SPARE_BUFFER, SPARE_OFF_HOURS,
     CONF_SOC_ENTITY, CONF_BATT_IN_ENTITY, CONF_BATT_OUT_ENTITY,
-    CONF_PHASE_ENTITIES, CONF_PHASE_MARGIN, GUARD_HOLD_S, GUARD_RECOVER_S, GUARD_STEP_PCT,
+    CONF_PHASE_ENTITIES, CONF_PHASE_MARGIN, GUARD_HOLD_S, GUARD_RECOVER_S, GUARD_STEP_PCT, PHASE_CHECK_S, PHASE_STALE_S, STALE_IMBALANCE,
     CONF_CONTROL_MODE, CONF_CONTROL_SLOT, CONF_INVERTER_PREFIX, CONF_CHARGE_FULL_KW, CONF_BATT_POWER_ENTITY,
     CONF_SLEEP_HOLD, CONF_SAVE_CHEAP,
 )
@@ -94,6 +96,8 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._unsub = async_track_time_change(hass, self._on_new_hour, minute=1, second=30)
         self._spare_on = False
         self._unsub_phase = None
+        self._unsub_stale = None
+        self._phase_source = "fas"   # "fas" (phase sensors), "nat" (inverter's grid power) or "ingen"
         self._unsub_back = None
         self._imbalance: dict[int, float] = {}
         self._guard_pushed: datetime | None = None
@@ -237,6 +241,9 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._unsub_phase:
             self._unsub_phase()
             self._unsub_phase = None
+        if self._unsub_stale:
+            self._unsub_stale()
+            self._unsub_stale = None
         if self._unsub_back:
             self._unsub_back()
             self._unsub_back = None
@@ -268,8 +275,11 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self.guard is None or self._unsub_phase:
             return
         self._unsub_phase = async_track_state_change_event(self.hass, self._phase_ids, self._on_phase_change)
+        self._unsub_stale = async_track_time_interval(self.hass, self._check_phase_stale, timedelta(seconds=PHASE_CHECK_S))
 
-    def _phase_currents(self) -> list[float] | None:
+    def _phase_currents(self, now: datetime | None = None) -> list[float] | None:
+        """The phase currents, or None when a sensor is missing, not a number or (with ``now``)
+        has not reported for PHASE_STALE_S seconds."""
         vals = []
         for eid in self._phase_ids:
             st = self.hass.states.get(eid)
@@ -277,7 +287,41 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 vals.append(abs(float(st.state)))
             except (AttributeError, TypeError, ValueError):
                 return None
+            seen = getattr(st, "last_reported", None) or st.last_updated
+            if now is not None and (now - seen).total_seconds() > PHASE_STALE_S:
+                return None
         return vals if len(vals) == 3 else None
+
+    def _grid_estimate(self, now: datetime) -> list[float] | None:
+        """Phase currents estimated from the inverter's total grid power when the phase sensors
+        stop: an even split times the hour's learned imbalance (heaviest / average phase)."""
+        prefix = str(self._opt(CONF_INVERTER_PREFIX) or "")
+        grid_w = self._float_state(f"sensor.{prefix}_grid_power") if prefix else None
+        if grid_w is None:
+            return None
+        a = kw_to_phase_a(max(0.0, grid_w) / 1000) * self._worst_factor(now)
+        return [a, a, a]
+
+    def _worst_factor(self, now: datetime) -> float:
+        return max(STALE_IMBALANCE, self._imbalance.get(now.hour, STALE_IMBALANCE))
+
+    @callback
+    def _check_phase_stale(self, _now=None) -> None:
+        """Every PHASE_CHECK_S: when the phase sensors have stopped (e.g. a Tibber Pulse that loses
+        its connection), protect the fuse with the inverter's grid power instead. With no
+        measurement at all, assume the phases are full so the charge rate steps down."""
+        if self.guard is None:
+            return
+        now = dt_util.now()
+        if self._phase_currents(now) is not None:
+            return   # fresh: the state change listener handles it
+        currents = self._grid_estimate(now)
+        if currents is None:
+            self._phase_source = "ingen"
+            currents = [self.guard.fuse_a] * 3
+        else:
+            self._phase_source = "nat"
+        self._guard_step(now, currents, self._worst_factor(now) if self._phase_source == "nat" else 0.0)
 
     def _planned_grid_kw(self, now: datetime) -> float:
         """Grid charging the plan wants this hour, as average power."""
@@ -289,12 +333,21 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     @callback
     def _on_phase_change(self, _event) -> None:
-        currents = self._phase_currents()
+        now = dt_util.now()
+        currents = self._phase_currents(now)
         if currents is None or self.guard is None:
             return
-        now = dt_util.now()
+        self._phase_source = "fas"
+        self._guard_step(now, currents)
+
+    @callback
+    def _guard_step(self, now: datetime, currents: list[float], batt_scale: float = 1.0) -> None:
+        """Feed the guard and write a new charge rate when its limit changes. ``batt_scale``: the
+        grid power estimate scales the battery's own current by the imbalance too, so the same
+        factor takes it out again."""
         batt_w = self._float_state(self._opt(CONF_BATT_POWER_ENTITY)) if self._opt(CONF_BATT_POWER_ENTITY) else None
-        changed = self.guard.update(now, currents, self._planned_grid_kw(now), max(0.0, (batt_w or 0.0) / 1000))
+        batt_kw = max(0.0, (batt_w or 0.0) / 1000) * batt_scale
+        changed = self.guard.update(now, currents, self._planned_grid_kw(now), batt_kw)
         if changed and self.controlling and self._command is not None and self._command.priority == BATTERY_FIRST:
             self.hass.async_create_task(self.control.async_set_rate(self._charge_pct(self._command)))
         info = self.guard.info()
@@ -318,6 +371,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         info["dagar"] = {k: days[k] for k in sorted(days)[-14:]}
         info["obalans"] = {str(h): f for h, f in sorted(self._imbalance.items())}
         info["lage"] = "styr" if self.controlling else "skugga"
+        info["matning"] = self._phase_source
         return info
 
     # ---------- control mode ----------
@@ -514,6 +568,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "batteri": self._opt(CONF_BATT_POWER_ENTITY) or f"sensor.{prefix}_battery_power",
                 "ac": f"sensor.{prefix}_ac_output_power",
                 "sol": f"sensor.{prefix}_pv_power",
+                "urladdning": f"number.{prefix}_grid_first_discharge_rate",
             }
         return out
 
