@@ -1,7 +1,8 @@
 """Switches for Batteriplanerare – quick settings for the planner itself.
 
-They only change the planner's own options and the simulated battery; nothing else in
-Home Assistant is touched (shadow mode).
+"Tillåt export" and "Sälj nu" only change the planner's own options and the simulated battery.
+"Stoppa batteriet" and "Använd batteriet" override the plan on the real inverter and only work
+in control mode; in shadow mode they stay off and do nothing.
 """
 
 from __future__ import annotations
@@ -17,7 +18,9 @@ from .sensor import _Entity
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback) -> None:
     c = hass.data[DOMAIN][entry.entry_id]
-    async_add_entities([AllowExportSwitch(c), SellNowSwitch(c)])
+    async_add_entities([AllowExportSwitch(c), SellNowSwitch(c),
+                        ManualSwitch(c, "stop", "battery_stop", "Stoppa batteriet", "mdi:battery-off-outline"),
+                        ManualSwitch(c, "use", "battery_use", "Använd batteriet", "mdi:battery-arrow-down-outline")])
 
 
 class AllowExportSwitch(_Entity, SwitchEntity):
@@ -63,3 +66,31 @@ class SellNowSwitch(_Entity, SwitchEntity):
 
     async def async_turn_off(self, **kwargs) -> None:
         await self.coordinator.async_set_sell_now(False)
+
+
+class ManualSwitch(_Entity, SwitchEntity):
+    """Override the plan by hand until switched off or until the next planned grid charge.
+
+    Stop: the battery stands still (discharge rate 0 %) and the inverter can fall asleep.
+    Use: the battery covers the house (Load first, 100 %). Only one of them is on at a time.
+    """
+
+    def __init__(self, c, value: str, key: str, name: str, icon: str):
+        super().__init__(c, key, name)
+        self._value = value
+        self._attr_icon = icon
+
+    @property
+    def available(self) -> bool:
+        return super().available and self.coordinator.controlling
+
+    @property
+    def is_on(self):
+        return self.coordinator.manual == self._value
+
+    async def async_turn_on(self, **kwargs) -> None:
+        await self.coordinator.async_set_manual(self._value)
+
+    async def async_turn_off(self, **kwargs) -> None:
+        if self.is_on:
+            await self.coordinator.async_set_manual(None)

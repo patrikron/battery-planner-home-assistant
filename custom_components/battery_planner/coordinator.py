@@ -325,9 +325,42 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if self.control.store.get("owned"):
                 await self.control.async_release()
             return
+        cmd = self._manual(cmd)
+        self._command = cmd
         if cmd.priority == BATTERY_FIRST:
             cmd = replace(cmd, charge_pct=self._charge_pct(cmd))  # self._command keeps the plan's rate
         await self.control.async_apply(cmd)
+
+    # ---------- "Stoppa batteriet" / "Använd batteriet" ----------
+    @property
+    def manual(self) -> str | None:
+        """'stop' or 'use' while a button in the card overrides the plan, else None."""
+        return self.state.get("control", {}).get("manual") if self.controlling else None
+
+    def _manual(self, cmd: Command) -> Command:
+        """Stop: Load first with discharge rate 0 % (the battery stands still and the inverter
+        can sleep). Use: Load first with 100 % (the battery covers the house). A planned grid
+        charge ends the override, so the new energy is used as the plan says."""
+        m = self.manual
+        if m is None:
+            return cmd
+        if cmd.priority == BATTERY_FIRST:
+            self.state["control"]["manual"] = None
+            return cmd
+        if m == "stop":
+            return Command(discharge_pct=0, reason="batteriet stoppat för hand")
+        return Command(discharge_pct=100, reason="batteriet används för hand")
+
+    async def async_set_manual(self, value: str | None) -> None:
+        if not self.controlling:
+            return   # shadow mode never touches the inverter
+        self.state["control"]["manual"] = value
+        self.state.pop("sleep_hold", None)
+        await self._async_control()
+        await self._save()
+        if self.data is not None:
+            self.data["control"] = self._control_summary()
+        self.async_update_listeners()
 
     def _sleep_hold(self, cmd: Command) -> Command:
         """Hold the battery with Load first and the on-grid stop level just under the state of

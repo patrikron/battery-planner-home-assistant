@@ -244,3 +244,42 @@ async def test_coordinator_sleep_hold_keeps_level_for_the_block(hass):
     coord.state.pop("sleep_hold", None)
     hass.states.async_set("sensor.soc", "11")
     assert coord._sleep_hold(hold).priority == GRID_FIRST   # nothing above the reserve to hold
+
+
+async def test_manual_stop_and_use_buttons(hass):
+    entry, _svc = await _setup(hass, CONTROL_GRID_CHARGE)
+    coord = hass.data[DOMAIN][entry.entry_id]
+    rate = f"number.{P}_grid_first_discharge_rate"
+    hass.states.async_set(rate, "100")
+    stop, use = "switch.batteriplanerare_stoppa_batteriet", "switch.batteriplanerare_anvand_batteriet"
+
+    # (the switch services are mocked here, so press the buttons through the coordinator)
+    svc = _services(hass)
+    await coord.async_set_manual("stop")
+    await hass.async_block_till_done()
+    assert _calls(svc)[rate] == 0
+    assert hass.states.get(stop).state == "on" and hass.states.get(use).state == "off"
+    assert hass.states.get("sensor.batteriplanerare_plan").attributes["styrning"]["for_hand"] == "stop"
+
+    # Back to the plan: the rate the stop left behind is set back to 100 %
+    hass.states.async_set(rate, "0")
+    svc = _services(hass)
+    await coord.async_set_manual(None)
+    await hass.async_block_till_done()
+    assert _calls(svc)[rate] == 100 and coord.manual is None
+
+    # Use, then a planned grid charge ends the override
+    hass.states.async_set(rate, "0")
+    svc = _services(hass)
+    await coord.async_set_manual("use")
+    await hass.async_block_till_done()
+    assert _calls(svc)[rate] == 100 and coord.manual == "use"
+    charge = Command(BATTERY_FIRST, "02:00", "05:00", charge_pct=30, stop_pct=60)
+    assert coord._manual(charge) is charge and coord.manual is None
+
+
+async def test_manual_buttons_do_nothing_in_shadow_mode(hass):
+    _entry, svc = await _setup(hass, "av")
+    st = hass.states.get("switch.batteriplanerare_stoppa_batteriet")
+    assert st.state == "unavailable"
+    assert _calls(svc) == {}

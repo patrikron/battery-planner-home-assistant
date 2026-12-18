@@ -9,12 +9,14 @@
  *   show_inverter: true   (rad med styrläge och vad växelriktaren ska göra nu)
  *   export_entity: switch.batteriplanerare_tillat_export
  *   sell_now_entity: switch.batteriplanerare_salj_nu
+ *   stop_entity: switch.batteriplanerare_stoppa_batteriet   (styrläget: "Stoppa batteriet")
+ *   use_entity: switch.batteriplanerare_anvand_batteriet    (styrläget: "Använd batteriet")
  * type: custom:battery-planner-insights-card   scenarier, besparing per dag, prognos mot utfall
  * type: custom:battery-planner-fuse-card       säkringsskydd per fas
  * type: custom:battery-planner-health-card     solprognosens källa och batteriets slitage
  * entity: sensor.batteriplanerare_plan   (valfri, standard)
  */
-const CARD_VERSION = "0.12.1";
+const CARD_VERSION = "0.13.0";
 
 const C = {
   bg: "var(--ha-card-background, var(--card-background-color, #14161b))",
@@ -171,6 +173,8 @@ class BatteryPlannerCard extends HTMLElement {
       show_inverter: true,
       export_entity: "switch.batteriplanerare_tillat_export",
       sell_now_entity: "switch.batteriplanerare_salj_nu",
+      stop_entity: "switch.batteriplanerare_stoppa_batteriet",
+      use_entity: "switch.batteriplanerare_anvand_batteriet",
       ...config,
     };
     if (!this.shadowRoot) {
@@ -243,7 +247,7 @@ class BatteryPlannerCard extends HTMLElement {
     this._hass = hass;
     const c = this._config || {};
     const sig = [c.entity, c.soc_entity, c.soc_kwh_entity, c.today_entity, c.month_entity, c.error_entity,
-      c.export_entity, c.sell_now_entity]
+      c.export_entity, c.sell_now_entity, c.stop_entity, c.use_entity]
       .map((id) => (hass.states[id] ? hass.states[id].last_updated : "")).join("|");
     if (sig === this._sig) return;
     this._sig = sig;
@@ -389,6 +393,7 @@ class BatteryPlannerCard extends HTMLElement {
     const expOn = exp && exp.state === "on";
     const sellOn = sell && sell.state === "on";
     return `<div class="ctrls">
+      ${this._manualButtons()}
       ${exp ? `<button class="ctrl ${expOn ? "on" : ""}" data-toggle="${c.export_entity}" aria-pressed="${expOn}"
         title="Får planen sälja från batteriet när det lönar sig">
         <ha-icon icon="mdi:transmission-tower-export"></ha-icon>Export ${expOn ? "på" : "av"}</button>` : ""}
@@ -402,6 +407,40 @@ class BatteryPlannerCard extends HTMLElement {
           : `<button class="ctrl" data-ask-sell aria-pressed="false" title="Sälj från batteriet resten av timmen, ner till reserven. Du får bekräfta först.">
               <ha-icon icon="mdi:cash-fast"></ha-icon>Sälj nu</button>`}
     </div>`;
+  }
+
+  /** Control mode only: stop the real battery (it stands still and the inverter can sleep) or
+   * start using it. Each button only shows when it would change something; an active one
+   * is highlighted, and a tap on it hands control back to the plan. */
+  _manualButtons() {
+    const c = this._config;
+    const stop = this._hass.states[c.stop_entity];
+    const use = this._hass.states[c.use_entity];
+    if (!stop || !use || stop.state === "unavailable" || use.state === "unavailable") return "";
+    const st = this._hass.states[c.entity];
+    const s = (st && st.attributes.styrning) || {};
+    const n = s.nu || {};
+    const charging = n.priority === "Battery first";
+    // The battery covers the house in Load first unless the discharge rate is 0 %
+    const used = !charging && (n.priority === "Grid first" ? (n.discharge_pct || 0) > 0 : (s.urladdning_pct ?? 100) > 0);
+    if (stop.state === "on") {
+      return `<button class="ctrl on" data-toggle="${c.stop_entity}" aria-pressed="true" title="Batteriet står still tills du trycker igen eller nästa nätladdning. Tryck för att följa planen.">
+          <ha-icon icon="mdi:battery-off-outline"></ha-icon>Batteriet stoppat · följ planen</button>
+        <button class="ctrl" data-toggle="${c.use_entity}" title="Batteriet täcker huset igen">
+          <ha-icon icon="mdi:battery-arrow-down-outline"></ha-icon>Använd batteriet</button>`;
+    }
+    if (use.state === "on") {
+      return `<button class="ctrl on" data-toggle="${c.use_entity}" aria-pressed="true" title="Batteriet täcker huset tills du trycker igen eller nästa nätladdning. Tryck för att följa planen.">
+          <ha-icon icon="mdi:battery-arrow-down-outline"></ha-icon>Batteriet används · följ planen</button>
+        <button class="ctrl" data-toggle="${c.stop_entity}" title="Batteriet står still och växelriktaren kan gå i viloläge">
+          <ha-icon icon="mdi:battery-off-outline"></ha-icon>Stoppa batteriet</button>`;
+    }
+    if (charging) return "";
+    return used
+      ? `<button class="ctrl" data-toggle="${c.stop_entity}" title="Batteriet står still och växelriktaren kan gå i viloläge, tills du trycker på Använd eller nästa nätladdning">
+          <ha-icon icon="mdi:battery-off-outline"></ha-icon>Stoppa batteriet</button>`
+      : `<button class="ctrl" data-toggle="${c.use_entity}" title="Batteriet täcker huset, tills du trycker igen eller nästa nätladdning">
+          <ha-icon icon="mdi:battery-arrow-down-outline"></ha-icon>Använd batteriet</button>`;
   }
 
   /** What the control mode wants from the inverter now, any error and the last write. */
@@ -425,7 +464,7 @@ class BatteryPlannerCard extends HTMLElement {
       <div class="why">${n.reason || ""}${writes ? lastTxt : ""}</div></div>
     </div>
     ${s.fel ? `<div class="inv err"><ha-icon icon="mdi:alert-circle-outline"></ha-icon><div>Kunde inte skriva till växelriktaren: ${s.fel}</div></div>` : ""}
-    ${n.priority === "Load first" && n.hold_stop_pct == null && s.urladdning_pct === 0 ? `<div class="inv warn"><ha-icon icon="mdi:alert-outline"></ha-icon><div>Urladdningstakten är 0 %. Då täcker batteriet inte huset i Load first heller.</div></div>` : ""}
+    ${n.priority === "Load first" && n.hold_stop_pct == null && s.urladdning_pct === 0 && s.for_hand !== "stop" ? `<div class="inv warn"><ha-icon icon="mdi:alert-outline"></ha-icon><div>Urladdningstakten är 0 %. Då täcker batteriet inte huset i Load first heller.</div></div>` : ""}
     ${writes && others.length ? `<div class="inv warn"><ha-icon icon="mdi:alert-outline"></ha-icon><div>Slot ${others.join(", ")} är också på. Nätladdning och stoppnivåer gäller för alla slottar.</div></div>` : ""}`;
   }
 
