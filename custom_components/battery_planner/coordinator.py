@@ -893,6 +893,9 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "current_action": cur["action"] if cur else None,
             "real_soc_pct": self._float_state(self._opt(CONF_SOC_ENTITY)) if self._opt(CONF_SOC_ENTITY) else None,
             "real_saving_today": days.get(today.isoformat(), {}).get("real"),
+            "real_soc_kwh": None if (rk := self.real_soc_kwh()) is None else round(rk, 2),
+            "real_saving_month": (round(sum(v["real"] for k, v in days.items() if k.startswith(ym) and "real" in v), 2)
+                                  if any("real" in v for k, v in days.items() if k.startswith(ym)) else None),
             "soc_kwh": round(float(self.state["soc"]), 2),
             "soc_pct": round(100 * float(self.state["soc"]) / self.params.capacity_kwh, 1),
             "saving_today": round(sav.get(today.isoformat(), 0.0), 2),
