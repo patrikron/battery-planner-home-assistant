@@ -17,7 +17,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from homeassistant.util import dt as dt_util
 
 from .const import (
-    CONF_ALLOW_EXPORT, CONF_CAPACITY, CONF_EFFICIENCY, CONF_EXPORT_ENTITY, CONF_FIRE_ENTITY, CONF_IDLE_W,
+    CONF_ALLOW_EXPORT, CONF_CAPACITY, CONF_EFFICIENCY, CONF_EXPORT_ENTITY, CONF_FIRE_ENTITY, CONF_IDLE_W, CONF_MIN_GRID_GAIN,
     CONF_FIRE_THRESHOLD, CONF_FUSE_A, CONF_HEATING_ENTITIES, CONF_OUTDOOR_ENTITY, CONF_WEATHER_ENTITY,
     CONF_IMPORT_ENTITY, CONF_MAX_CHARGE, CONF_MAX_DISCHARGE, CONF_MIN_SOC, CONF_PRICE_ENTITY,
     CONF_SELL_ENTITY, CONF_SELL_BUFFER, CONF_SELL_MARGIN, CONF_WEAR_COST, DEFAULTS, DOMAIN, FORECAST_WEEKS, HISTORY_DAYS,
@@ -122,6 +122,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             eff_discharge=eff ** 0.5,
             wear_cost=float(self._opt(CONF_WEAR_COST)),
             idle_kw=float(self._opt(CONF_IDLE_W) or 0) / 1000,
+            min_grid_gain=float(self._opt(CONF_MIN_GRID_GAIN) or 0),
             allow_export=bool(self._opt(CONF_ALLOW_EXPORT)),
             sell_margin=float(self._opt(CONF_SELL_MARGIN)),
             sell_buffer=float(self._opt(CONF_SELL_BUFFER)) / 100,
@@ -362,23 +363,35 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return self.state.get("control", {}).get("manual") if self.controlling else None
 
     def _manual(self, cmd: Command) -> Command:
-        """Stop: Load first with discharge rate 0 % (the battery stands still and the inverter
-        can sleep). Use: Load first with 100 % (the battery covers the house). A planned grid
-        charge ends the override, so the new energy is used as the plan says."""
+        """Stop: Load first with the on-grid stop level 1 % under the state of charge when the
+        button was pressed, so the battery stops there and the inverter can fall asleep (with
+        discharge rate 0 % it stood still but stayed awake). Without a real state of charge it
+        falls back to 0 %. Use: Load first with 100 % (the battery covers the house). A planned
+        grid charge ends the override, so the new energy is used as the plan says."""
         m = self.manual
         if m is None:
             return cmd
         if cmd.priority == BATTERY_FIRST:
             self.state["control"]["manual"] = None
+            self.state["control"].pop("manual_pct", None)
             return cmd
         if m == "stop":
-            return Command(discharge_pct=0, reason="batteriet stoppat för hand")
+            pct = self.state["control"].get("manual_pct")
+            if pct is None:
+                return Command(discharge_pct=0, reason="batteriet stoppat för hand")
+            return Command(hold_stop_pct=pct, reason=f"batteriet stoppat för hand (stopp {pct} %)")
         return Command(discharge_pct=100, reason="batteriet används för hand")
 
     async def async_set_manual(self, value: str | None) -> None:
         if not self.controlling:
             return   # shadow mode never touches the inverter
         self.state["control"]["manual"] = value
+        self.state["control"].pop("manual_pct", None)
+        if value == "stop":
+            soc = self._float_state(self._opt(CONF_SOC_ENTITY)) if self._opt(CONF_SOC_ENTITY) else None
+            if soc is not None:
+                # Fixed for the whole stop, otherwise it would follow the state of charge down
+                self.state["control"]["manual_pct"] = max(int(round(float(self._opt(CONF_MIN_SOC)))), int(soc) - 1)
         self.state.pop("sleep_hold", None)
         await self._save()
         await self.async_refresh()   # plans the current hour as the button says, then writes it
@@ -419,6 +432,14 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                "nu": cmd.as_dict() if cmd else None}
         if self.control is not None:
             out.update(self.control.info())
+        # Live sensors the card reads to show whether the inverter sleeps or draws power while waiting
+        prefix = str(self._opt(CONF_INVERTER_PREFIX) or "")
+        if prefix:
+            out["sensorer"] = {
+                "batteri": self._opt(CONF_BATT_POWER_ENTITY) or f"sensor.{prefix}_battery_power",
+                "ac": f"sensor.{prefix}_ac_output_power",
+                "sol": f"sensor.{prefix}_pv_power",
+            }
         return out
 
     # ---------- "Sälj nu" ----------
@@ -976,6 +997,9 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "saving_total": round(sum(sav.values()), 2),
             "saving_daily": sav,
             "planned_saving": round(result.saving, 2),
+            "grid_gain": None if result.grid_gain is None else {
+                "vinst": round(result.grid_gain, 2), "grans": self.params.min_grid_gain, "hoppad": result.grid_skipped,
+            },
             "saving_tomorrow_fc": None if getattr(self, "_saving_tomorrow", None) is None
             else round(self._saving_tomorrow, 2),
             "sell_now": self.sell_now_active,

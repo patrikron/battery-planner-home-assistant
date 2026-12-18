@@ -16,7 +16,7 @@
  * type: custom:battery-planner-health-card     solprognosens källa och batteriets slitage
  * entity: sensor.batteriplanerare_plan   (valfri, standard)
  */
-const CARD_VERSION = "0.13.1";
+const CARD_VERSION = "0.14.0";
 
 const C = {
   bg: "var(--ha-card-background, var(--card-background-color, #14161b))",
@@ -248,7 +248,7 @@ class BatteryPlannerCard extends HTMLElement {
     const c = this._config || {};
     const sig = [c.entity, c.soc_entity, c.soc_kwh_entity, c.today_entity, c.month_entity, c.error_entity,
       c.export_entity, c.sell_now_entity, c.stop_entity, c.use_entity]
-      .map((id) => (hass.states[id] ? hass.states[id].last_updated : "")).join("|");
+      .map((id) => (hass.states[id] ? hass.states[id].last_updated : "")).join("|") + "|" + this._sleepHtml();
     if (sig === this._sig) return;
     this._sig = sig;
     this._render();
@@ -330,7 +330,7 @@ class BatteryPlannerCard extends HTMLElement {
         </div>
         <div class="stats">
           ${this._ring(ringSoc)}
-          <div class="kv"><div class="k">I batteriet</div><div class="v">${shownKwh !== null ? shownKwh.toLocaleString("sv-SE", { maximumFractionDigits: 1 }) + " kWh" : "–"}</div>${subSoc}</div>
+          <div class="kv"><div class="k">I batteriet</div><div class="v">${shownKwh !== null ? shownKwh.toLocaleString("sv-SE", { maximumFractionDigits: 1 }) + " kWh" : "–"}</div>${subSoc}${this._sleepHtml()}</div>
           <div class="kv"><div class="k">Sparat idag</div><div class="v accent" title="${ctrl ? "Vad det riktiga batteriet sparade: elmätaren mot huset utan batteri" : "Det virtuella batteriets besparing"}">${fmtKr(todayShown)}</div>${todayFc !== undefined && todayFc !== null ? `<div class="fc" title="Sparat hittills plus det planen räknar med under resten av dagen">beräknat ${fmtKr(todayFc)}</div>` : ""}</div>
           <div class="kv"><div class="k">Denna månad</div><div class="v">${fmtKr(monthShown)}</div></div>
         </div>
@@ -355,8 +355,8 @@ class BatteryPlannerCard extends HTMLElement {
         ${view === "history" ? "" : view === "tomorrow"
           ? (tom.length && tomFc !== undefined && tomFc !== null
             ? `<div class="next" title="Det planen räknar med att spara imorgon, bokfört som en vanlig dag"><ha-icon icon="mdi:piggy-bank-outline"></ha-icon>Beräknad besparing imorgon: <b>${fmtKr(tomFc)}</b></div>`
-            : "") + this._daySchedule(tom)
-          : `<div class="next"><ha-icon icon="mdi:clock-outline"></ha-icon>${nextEventText(plan)}</div>`}
+            : "") + this._gridGain(st.attributes.natladdning_vinst) + this._daySchedule(tom)
+          : `<div class="next"><ha-icon icon="mdi:clock-outline"></ha-icon>${nextEventText(plan)}</div>${this._gridGain(st.attributes.natladdning_vinst)}`}
         ${c.show_inverter && view === "next" ? this._inverter(st.attributes.styrning) : ""}
         ${c.show_controls ? this._controls() : ""}
         ${this._more(view, `
@@ -426,7 +426,7 @@ class BatteryPlannerCard extends HTMLElement {
     if (stop.state === "on") {
       return `<button class="ctrl on" data-toggle="${c.stop_entity}" aria-pressed="true" title="Batteriet står still tills du trycker igen eller nästa nätladdning. Tryck för att följa planen.">
           <ha-icon icon="mdi:battery-off-outline"></ha-icon>Batteriet stoppat · följ planen</button>
-        <button class="ctrl" data-toggle="${c.use_entity}" title="Batteriet täcker huset igen">
+        <button class="ctrl" data-toggle="${c.use_entity}" title="Batteriet täcker huset igen. Efter ett stopp kan växelriktaren låta batteriet vila upp till cirka 3 timmar innan det börjar.">
           <ha-icon icon="mdi:battery-arrow-down-outline"></ha-icon>Använd batteriet</button>`;
     }
     if (use.state === "on") {
@@ -444,6 +444,28 @@ class BatteryPlannerCard extends HTMLElement {
   }
 
   /** What the control mode wants from the inverter now, any error and the last write. */
+  // Whether the inverter sleeps (standby, 0 W) or stays awake and draws power while the battery waits.
+  // Read live from the inverter's sensors, rounded so the card only re-renders when the text changes.
+  _sleepHtml() {
+    const st = this._hass && this._config && this._hass.states[this._config.entity];
+    const ids = st && (st.attributes.styrning || {}).sensorer;
+    if (!ids || !this._hass.states[ids.ac]) return "";
+    const bs = this._hass.states[ids.batteri];
+    const div = (cls, txt, title) => `<div class="fc sleep ${cls}" title="${title}">${txt}</div>`;
+    if (!bs || bs.state === "unknown" || bs.state === "unavailable") {
+      return div("off", "Standby (batteriet i djupvila)", "Batteriet rapporterar ingen effekt: BMS:en sover och drar inget");
+    }
+    const bw = this._num(ids.batteri) || 0;
+    const aw = this._num(ids.ac) || 0;
+    const pw = this._num(ids.sol) || 0;
+    if (Math.abs(bw) >= 50) return "";  // charging or discharging, the chip says which
+    if (pw >= 50) return div("sun", "Vaken på solen", "Växelriktaren går på solen; batteriet står still");
+    if (Math.abs(aw) < 30) return div("off", "Standby · 0 W", "Växelriktaren sover och drar inget från nätet");
+    const draw = Math.round(Math.abs(aw) / 10) * 10;
+    return div("awake", `Vaken utan att arbeta · drar ${draw} W`,
+      "Batteriet står still men växelriktaren är vaken och drar ström från nätet. Den somnar ungefär 45 min efter att batteriet nått reserven eller stoppnivån.");
+  }
+
   _inverter(s) {
     if (!s || !s.nu) return "";
     const n = s.nu;
@@ -494,7 +516,7 @@ class BatteryPlannerCard extends HTMLElement {
         <span class="when"><span class="day">${dayLabel(s.from, now)}</span>${hh(s.from)}–${hh(s.to)}</span>
         <span class="amt"><b>${kwh(tot)} kWh</b>${src.join("")}</span>
         <span class="price">${avg}</span>
-        <span class="after" title="Energi i batteriet efteråt">→ ${kwh(s.soc)} kWh</span>
+        <span class="after" title="Energi i batteriet när blocket slutar">kvar ${kwh(s.soc)} kWh</span>
       </div>`;
     }).join("");
     const g = all.reduce((a, s) => a + s.grid, 0), sol = all.reduce((a, s) => a + s.sol, 0), cost = all.reduce((a, s) => a + s.cost, 0);
@@ -535,6 +557,14 @@ class BatteryPlannerCard extends HTMLElement {
       ${this._daySchedule(rows, "Det här gjorde batteriet", "Batteriet stod still hela dagen")}`;
   }
 
+  // Grid charging left out because it would gain less than "Minsta vinst" (or kept, with its gain)
+  _gridGain(g) {
+    if (!g || !g.grans) return "";
+    return g.hoppad
+      ? `<div class="fc gain" title="Nätladdningen hade gett mindre än gränsen under Konfigurera, så batteriet laddar bara från solen">Ingen nätladdning: den hade gett ${fmtKr(g.vinst)}, gränsen är ${fmtKr(g.grans)}</div>`
+      : `<div class="fc gain" title="Vad nätladdningen i planen väntas ge efter förluster, tomgång och slitage">Nätladdningen väntas ge ${fmtKr(g.vinst)} (gräns ${fmtKr(g.grans)})</div>`;
+  }
+
   _daySchedule(rows, title, idleTxt) {
     if (!rows.length) return "";
     const kwh = (v) => v.toLocaleString("sv-SE", { maximumFractionDigits: 1 });
@@ -546,7 +576,7 @@ class BatteryPlannerCard extends HTMLElement {
         <span class="when">${hh(s.from)}–${hh(s.to)}</span>
         <span class="amt"><i class="dot ${KIND_CLS[s.kind]}"></i>${KIND_TXT[s.kind]}</span>
         <span class="price">${kwh(s.kwh)} kWh${s.kind === "grid" ? ` · ca ${fmtKr(s.cost)}` : ""}</span>
-        <span class="after" title="Energi i batteriet efteråt">→ ${kwh(s.soc)} kWh</span>
+        <span class="after" title="Energi i batteriet när blocket slutar">kvar ${kwh(s.soc)} kWh</span>
       </div>`).join("");
     const sum = (k) => sp.filter((s) => s.kind === k).reduce((a, s) => a + s.kwh, 0);
     const parts = [];
@@ -707,6 +737,8 @@ class BatteryPlannerCard extends HTMLElement {
       .kv .v { font-size:1.15em; font-weight:600; }
       .kv .v.accent { color:${C.amber}; }
       .kv .fc { font-size:0.75em; color:${C.muted}; font-variant-numeric:tabular-nums; }
+      .kv .fc.sleep.awake { color:${C.amber}; }
+      .kv .fc.sleep.off { color:${C.sell}; }
       .chart { width:100%; height:auto; display:block; margin-top:4px; }
       .chartwrap { position:relative; }
       .chart .hit { fill:transparent; cursor:pointer; }
