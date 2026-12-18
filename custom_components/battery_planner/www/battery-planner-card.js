@@ -16,7 +16,7 @@
  * type: custom:battery-planner-health-card     solprognosens källa och batteriets slitage
  * entity: sensor.batteriplanerare_plan   (valfri, standard)
  */
-const CARD_VERSION = "0.13.2";
+const CARD_VERSION = "0.14.0";
 
 const C = {
   bg: "var(--ha-card-background, var(--card-background-color, #14161b))",
@@ -355,8 +355,8 @@ class BatteryPlannerCard extends HTMLElement {
         ${view === "history" ? "" : view === "tomorrow"
           ? (tom.length && tomFc !== undefined && tomFc !== null
             ? `<div class="next" title="Det planen räknar med att spara imorgon, bokfört som en vanlig dag"><ha-icon icon="mdi:piggy-bank-outline"></ha-icon>Beräknad besparing imorgon: <b>${fmtKr(tomFc)}</b></div>`
-            : "") + this._daySchedule(tom)
-          : `<div class="next"><ha-icon icon="mdi:clock-outline"></ha-icon>${nextEventText(plan)}</div>`}
+            : "") + this._gridGain(st.attributes.natladdning_vinst) + this._daySchedule(tom)
+          : `<div class="next"><ha-icon icon="mdi:clock-outline"></ha-icon>${nextEventText(plan)}</div>${this._gridGain(st.attributes.natladdning_vinst)}`}
         ${c.show_inverter && view === "next" ? this._inverter(st.attributes.styrning) : ""}
         ${c.show_controls ? this._controls() : ""}
         ${this._more(view, `
@@ -533,6 +533,14 @@ class BatteryPlannerCard extends HTMLElement {
         <span><i class="sw soc"></i>Laddnivå</span>
       </div>
       ${this._daySchedule(rows, "Det här gjorde batteriet", "Batteriet stod still hela dagen")}`;
+  }
+
+  // Grid charging left out because it would gain less than "Minsta vinst" (or kept, with its gain)
+  _gridGain(g) {
+    if (!g || !g.grans) return "";
+    return g.hoppad
+      ? `<div class="fc gain" title="Nätladdningen hade gett mindre än gränsen under Konfigurera, så batteriet laddar bara från solen">Ingen nätladdning: den hade gett ${fmtKr(g.vinst)}, gränsen är ${fmtKr(g.grans)}</div>`
+      : `<div class="fc gain" title="Vad nätladdningen i planen väntas ge efter förluster, tomgång och slitage">Nätladdningen väntas ge ${fmtKr(g.vinst)} (gräns ${fmtKr(g.grans)})</div>`;
   }
 
   _daySchedule(rows, title, idleTxt) {

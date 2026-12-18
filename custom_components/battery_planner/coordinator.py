@@ -17,7 +17,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from homeassistant.util import dt as dt_util
 
 from .const import (
-    CONF_ALLOW_EXPORT, CONF_CAPACITY, CONF_EFFICIENCY, CONF_EXPORT_ENTITY, CONF_FIRE_ENTITY, CONF_IDLE_W,
+    CONF_ALLOW_EXPORT, CONF_CAPACITY, CONF_EFFICIENCY, CONF_EXPORT_ENTITY, CONF_FIRE_ENTITY, CONF_IDLE_W, CONF_MIN_GRID_GAIN,
     CONF_FIRE_THRESHOLD, CONF_FUSE_A, CONF_HEATING_ENTITIES, CONF_OUTDOOR_ENTITY, CONF_WEATHER_ENTITY,
     CONF_IMPORT_ENTITY, CONF_MAX_CHARGE, CONF_MAX_DISCHARGE, CONF_MIN_SOC, CONF_PRICE_ENTITY,
     CONF_SELL_ENTITY, CONF_SELL_BUFFER, CONF_SELL_MARGIN, CONF_WEAR_COST, DEFAULTS, DOMAIN, FORECAST_WEEKS, HISTORY_DAYS,
@@ -122,6 +122,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             eff_discharge=eff ** 0.5,
             wear_cost=float(self._opt(CONF_WEAR_COST)),
             idle_kw=float(self._opt(CONF_IDLE_W) or 0) / 1000,
+            min_grid_gain=float(self._opt(CONF_MIN_GRID_GAIN) or 0),
             allow_export=bool(self._opt(CONF_ALLOW_EXPORT)),
             sell_margin=float(self._opt(CONF_SELL_MARGIN)),
             sell_buffer=float(self._opt(CONF_SELL_BUFFER)) / 100,
@@ -988,6 +989,9 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "saving_total": round(sum(sav.values()), 2),
             "saving_daily": sav,
             "planned_saving": round(result.saving, 2),
+            "grid_gain": None if result.grid_gain is None else {
+                "vinst": round(result.grid_gain, 2), "grans": self.params.min_grid_gain, "hoppad": result.grid_skipped,
+            },
             "saving_tomorrow_fc": None if getattr(self, "_saving_tomorrow", None) is None
             else round(self._saving_tomorrow, 2),
             "sell_now": self.sell_now_active,

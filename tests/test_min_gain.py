@@ -1,0 +1,35 @@
+"""Minsta vinst för nätladdning."""
+from custom_components.battery_planner.optimizer import BatteryParams, optimize
+
+
+def _bp(**kw):
+    return BatteryParams(capacity_kwh=30, min_soc=0.1, max_charge_kw=5, max_discharge_kw=5,
+                         eff_charge=0.97, eff_discharge=0.97, wear_cost=0.15, idle_kw=0.16, **kw)
+
+
+def _day(spread):
+    # cheap night, dear evening; 24 hours with 1 kWh load each
+    price = [1.0] * 6 + [1.0 + spread] * 18
+    return price, [0.3] * 24, [1.0] * 24, [0.0] * 24, [11.0] * 24
+
+
+def test_small_gain_skips_grid_charging():
+    price, sell, load, surplus, room = _day(0.6)
+    plan = optimize(price, sell, load, surplus, room, 3.0, _bp())
+    assert sum(h.grid_charge for h in plan.hours) > 1
+    gated = optimize(price, sell, load, surplus, room, 3.0, _bp(min_grid_gain=50))
+    assert sum(h.grid_charge for h in gated.hours) == 0
+    assert gated.grid_skipped and 0 < gated.grid_gain < 50
+
+
+def test_large_gain_keeps_grid_charging():
+    price, sell, load, surplus, room = _day(1.5)
+    gated = optimize(price, sell, load, surplus, room, 3.0, _bp(min_grid_gain=5))
+    assert sum(h.grid_charge for h in gated.hours) > 1
+    assert not gated.grid_skipped and gated.grid_gain >= 5
+
+
+def test_no_limit_changes_nothing():
+    price, sell, load, surplus, room = _day(0.6)
+    a = optimize(price, sell, load, surplus, room, 3.0, _bp())
+    assert a.grid_gain is None and not a.grid_skipped

@@ -13,7 +13,7 @@ horizon it chooses the next state of charge so that the total electricity cost
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 INF_CAP = float("inf")
 
@@ -36,6 +36,7 @@ class BatteryParams:
     high_soc: float = 0.8          # fraction above which standing charge is discouraged
     hold_cost: float = 0.0         # kr per kWh and hour kept above high_soc (not part of reported cost)
     idle_kw: float = 0.0           # the battery system's own consumption, drawn every hour it is awake
+    min_grid_gain: float = 0.0     # kr the grid charging in a plan must gain, otherwise the plan charges only from the sun
 
     @property
     def lo(self) -> float:
@@ -73,6 +74,8 @@ class PlanResult:
     hours: list[HourPlan] = field(default_factory=list)
     total_cost: float = 0.0
     total_cost_without: float = 0.0
+    grid_gain: float | None = None  # kr the plan's grid charging gains over charging only from the sun
+    grid_skipped: bool = False      # grid charging was left out because it gained less than bp.min_grid_gain
 
     @property
     def saving(self) -> float:
@@ -182,6 +185,8 @@ def optimize(price, sell, load, surplus, grid_room, soc0: float, bp: BatteryPara
     if terminal_value is None:
         sp = sorted(price)
         terminal_value = sp[len(sp) // 4] * bp.eff_discharge * 0.9
+    if bp.min_grid_gain > 0:
+        return _with_min_gain(price, sell, load, surplus, grid_room, soc0, bp, terminal_value, export_cap)
     if export_cap is None and bp.allow_export and bp.sell_buffer > 0:
         hi_load = [l * (1 + bp.sell_buffer) for l in load]
         hi_room = [max(0.0, r - (hl - l)) for r, l, hl in zip(grid_room, load, hi_load)]
@@ -235,6 +240,31 @@ def optimize(price, sell, load, surplus, grid_room, soc0: float, bp: BatteryPara
         result.total_cost_without += base
         i = j
     return result
+
+
+def _with_min_gain(price, sell, load, surplus, grid_room, soc0, bp, terminal_value, export_cap) -> PlanResult:
+    """Keep the plan's grid charging only when it gains at least ``bp.min_grid_gain`` kr.
+
+    The gain is the plan's cost (with the energy left at the end valued at ``terminal_value``)
+    compared with the best plan that charges only from the sun. Losses, the battery's own
+    consumption and wear are part of both costs.
+    """
+    bp0 = replace(bp, min_grid_gain=0.0)
+    plan = optimize(price, sell, load, surplus, grid_room, soc0, bp0, terminal_value, export_cap)
+    if not any(hp.grid_charge > 0.05 for hp in plan.hours):
+        return plan
+    sun = optimize(price, sell, load, surplus, [0.0] * len(price), soc0, bp0, terminal_value, export_cap)
+
+    def total(r: PlanResult) -> float:
+        end = r.hours[-1].soc_end if r.hours else soc0
+        return r.total_cost - (end - bp.lo) * terminal_value
+
+    gain = total(sun) - total(plan)
+    if gain < bp.min_grid_gain:
+        sun.grid_gain, sun.grid_skipped = gain, True
+        return sun
+    plan.grid_gain = gain
+    return plan
 
 
 def sell_hour(soc: float, price: float, sell: float, load: float, surplus: float, bp: BatteryParams,
