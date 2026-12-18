@@ -248,7 +248,7 @@ class BatteryPlannerCard extends HTMLElement {
     const c = this._config || {};
     const sig = [c.entity, c.soc_entity, c.soc_kwh_entity, c.today_entity, c.month_entity, c.error_entity,
       c.export_entity, c.sell_now_entity, c.stop_entity, c.use_entity]
-      .map((id) => (hass.states[id] ? hass.states[id].last_updated : "")).join("|");
+      .map((id) => (hass.states[id] ? hass.states[id].last_updated : "")).join("|") + "|" + this._sleepHtml();
     if (sig === this._sig) return;
     this._sig = sig;
     this._render();
@@ -330,7 +330,7 @@ class BatteryPlannerCard extends HTMLElement {
         </div>
         <div class="stats">
           ${this._ring(ringSoc)}
-          <div class="kv"><div class="k">I batteriet</div><div class="v">${shownKwh !== null ? shownKwh.toLocaleString("sv-SE", { maximumFractionDigits: 1 }) + " kWh" : "–"}</div>${subSoc}</div>
+          <div class="kv"><div class="k">I batteriet</div><div class="v">${shownKwh !== null ? shownKwh.toLocaleString("sv-SE", { maximumFractionDigits: 1 }) + " kWh" : "–"}</div>${subSoc}${this._sleepHtml()}</div>
           <div class="kv"><div class="k">Sparat idag</div><div class="v accent" title="${ctrl ? "Vad det riktiga batteriet sparade: elmätaren mot huset utan batteri" : "Det virtuella batteriets besparing"}">${fmtKr(todayShown)}</div>${todayFc !== undefined && todayFc !== null ? `<div class="fc" title="Sparat hittills plus det planen räknar med under resten av dagen">beräknat ${fmtKr(todayFc)}</div>` : ""}</div>
           <div class="kv"><div class="k">Denna månad</div><div class="v">${fmtKr(monthShown)}</div></div>
         </div>
@@ -444,6 +444,28 @@ class BatteryPlannerCard extends HTMLElement {
   }
 
   /** What the control mode wants from the inverter now, any error and the last write. */
+  // Whether the inverter sleeps (standby, 0 W) or stays awake and draws power while the battery waits.
+  // Read live from the inverter's sensors, rounded so the card only re-renders when the text changes.
+  _sleepHtml() {
+    const st = this._hass && this._config && this._hass.states[this._config.entity];
+    const ids = st && (st.attributes.styrning || {}).sensorer;
+    if (!ids || !this._hass.states[ids.ac]) return "";
+    const bs = this._hass.states[ids.batteri];
+    const div = (cls, txt, title) => `<div class="fc sleep ${cls}" title="${title}">${txt}</div>`;
+    if (!bs || bs.state === "unknown" || bs.state === "unavailable") {
+      return div("off", "Standby (batteriet i djupvila)", "Batteriet rapporterar ingen effekt: BMS:en sover och drar inget");
+    }
+    const bw = this._num(ids.batteri) || 0;
+    const aw = this._num(ids.ac) || 0;
+    const pw = this._num(ids.sol) || 0;
+    if (Math.abs(bw) >= 50) return "";  // charging or discharging, the chip says which
+    if (pw >= 50) return div("sun", "Vaken på solen", "Växelriktaren går på solen; batteriet står still");
+    if (Math.abs(aw) < 30) return div("off", "Standby · 0 W", "Växelriktaren sover och drar inget från nätet");
+    const draw = Math.round(Math.abs(aw) / 10) * 10;
+    return div("awake", `Vaken utan att arbeta · drar ${draw} W`,
+      "Batteriet står still men växelriktaren är vaken och drar ström från nätet. Den somnar ungefär 45 min efter att batteriet nått reserven eller stoppnivån.");
+  }
+
   _inverter(s) {
     if (!s || !s.nu) return "";
     const n = s.nu;
@@ -715,6 +737,8 @@ class BatteryPlannerCard extends HTMLElement {
       .kv .v { font-size:1.15em; font-weight:600; }
       .kv .v.accent { color:${C.amber}; }
       .kv .fc { font-size:0.75em; color:${C.muted}; font-variant-numeric:tabular-nums; }
+      .kv .fc.sleep.awake { color:${C.amber}; }
+      .kv .fc.sleep.off { color:${C.sell}; }
       .chart { width:100%; height:auto; display:block; margin-top:4px; }
       .chartwrap { position:relative; }
       .chart .hit { fill:transparent; cursor:pointer; }

@@ -432,6 +432,14 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                "nu": cmd.as_dict() if cmd else None}
         if self.control is not None:
             out.update(self.control.info())
+        # Live sensors the card reads to show whether the inverter sleeps or draws power while waiting
+        prefix = str(self._opt(CONF_INVERTER_PREFIX) or "")
+        if prefix:
+            out["sensorer"] = {
+                "batteri": self._opt(CONF_BATT_POWER_ENTITY) or f"sensor.{prefix}_battery_power",
+                "ac": f"sensor.{prefix}_ac_output_power",
+                "sol": f"sensor.{prefix}_pv_power",
+            }
         return out
 
     # ---------- "Sälj nu" ----------
