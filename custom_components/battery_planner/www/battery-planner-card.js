@@ -256,7 +256,7 @@ class BatteryPlannerCard extends HTMLElement {
     const c = this._config || {};
     const sig = [c.entity, c.soc_entity, c.soc_kwh_entity, c.today_entity, c.month_entity, c.error_entity,
       c.export_entity, c.sell_now_entity, c.stop_entity, c.use_entity, c.charge_entity]
-      .map((id) => (hass.states[id] ? hass.states[id].last_updated : "")).join("|") + "|" + this._sleepHtml();
+      .map((id) => (hass.states[id] ? hass.states[id].last_updated : "")).join("|") + "|" + this._sleepHtml() + "|" + this._liveRate((hass.states[c.entity] || { attributes: {} }).attributes.styrning);
     if (sig === this._sig) return;
     this._sig = sig;
     this._render();
@@ -436,6 +436,12 @@ class BatteryPlannerCard extends HTMLElement {
           <ha-icon icon="mdi:battery-charging-high"></ha-icon>Ladda billigt</button>`;
   }
 
+  /** The discharge rate, live from the inverter when the attribute names it. */
+  _liveRate(s) {
+    const live = s && s.sensorer ? this._num(s.sensorer.urladdning) : null;
+    return live !== null ? live : (s ? s.urladdning_pct ?? null : null);
+  }
+
   _stopUseButtons() {
     const c = this._config;
     const stop = this._hass.states[c.stop_entity];
@@ -445,8 +451,10 @@ class BatteryPlannerCard extends HTMLElement {
     const s = (st && st.attributes.styrning) || {};
     const n = s.nu || {};
     const charging = n.priority === "Battery first";
-    // The battery covers the house in Load first unless the discharge rate is 0 %
-    const used = !charging && (n.priority === "Grid first" ? (n.discharge_pct || 0) > 0 : (s.urladdning_pct ?? 100) > 0);
+    // The battery covers the house in Load first unless the discharge rate is 0 %. Read the rate
+    // live: the attribute is only refreshed with the plan, so it lagged after a write.
+    const rate = this._liveRate(s) ?? 100;
+    const used = !charging && (n.priority === "Grid first" ? (n.discharge_pct || 0) > 0 : rate > 0);
     if (stop.state === "on") {
       return `<button class="ctrl on" data-toggle="${c.stop_entity}" aria-pressed="true" title="Batteriet står still tills du trycker igen eller nästa nätladdning. Tryck för att följa planen.">
           <ha-icon icon="mdi:battery-off-outline"></ha-icon>Batteriet stoppat · följ planen</button>
@@ -518,7 +526,7 @@ class BatteryPlannerCard extends HTMLElement {
       <div class="why">${n.reason || ""}${writes ? lastTxt : ""}</div></div>
     </div>
     ${s.fel ? `<div class="inv err"><ha-icon icon="mdi:alert-circle-outline"></ha-icon><div>Kunde inte skriva till växelriktaren: ${s.fel}</div></div>` : ""}
-    ${n.priority === "Load first" && n.hold_stop_pct == null && s.urladdning_pct === 0 && s.for_hand !== "stop" ? `<div class="inv warn"><ha-icon icon="mdi:alert-outline"></ha-icon><div>Urladdningstakten är 0 %. Då täcker batteriet inte huset i Load first heller.</div></div>` : ""}
+    ${n.priority === "Load first" && n.hold_stop_pct == null && this._liveRate(s) === 0 && s.for_hand !== "stop" ? `<div class="inv warn"><ha-icon icon="mdi:alert-outline"></ha-icon><div>Urladdningstakten är 0 %. Då täcker batteriet inte huset i Load first heller.</div></div>` : ""}
     ${writes && others.length ? `<div class="inv warn"><ha-icon icon="mdi:alert-outline"></ha-icon><div>Slot ${others.join(", ")} är också på. Nätladdning och stoppnivåer gäller för alla slottar.</div></div>` : ""}`;
   }
 

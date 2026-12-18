@@ -568,6 +568,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "batteri": self._opt(CONF_BATT_POWER_ENTITY) or f"sensor.{prefix}_battery_power",
                 "ac": f"sensor.{prefix}_ac_output_power",
                 "sol": f"sensor.{prefix}_pv_power",
+                "urladdning": f"number.{prefix}_grid_first_discharge_rate",
             }
         return out
 
