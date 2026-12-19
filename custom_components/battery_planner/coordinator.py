@@ -32,7 +32,7 @@ from .const import (
     HIGH_SOC, HOLD_COST, CONF_SPARE_HEAT_KW, CONF_SPARE_BUFFER, SPARE_OFF_HOURS,
     CONF_SOC_ENTITY, CONF_BATT_IN_ENTITY, CONF_BATT_OUT_ENTITY,
     CONF_PHASE_ENTITIES, CONF_PHASE_MARGIN, GUARD_HOLD_S, GUARD_RECOVER_S, GUARD_STEP_PCT, PHASE_CHECK_S, PHASE_STALE_S, STALE_IMBALANCE,
-    WAKE_CHECK_S, WAKE_MAX_S, WAKE_STALE_S, WAKE_VOLTAGE_V, CAR_MIN_KWH, CAR_REPLAN_S, CAR_WINDOW_S,
+    WAKE_CHECK_S, WAKE_MAX_S, SOC_KEEP_H, WAKE_STALE_S, WAKE_VOLTAGE_V, CAR_MIN_KWH, CAR_REPLAN_S, CAR_WINDOW_S,
     FILL_CHECK_S, FILL_MARGIN_KW, FILL_MIN_KW,
     CONF_CONTROL_MODE, CONF_CONTROL_SLOT, CONF_INVERTER_PREFIX, CONF_CHARGE_FULL_KW, CONF_BATT_POWER_ENTITY,
     CONF_SLEEP_HOLD, CONF_SAVE_CHEAP,
@@ -154,8 +154,34 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Charge power at a charge rate of 100 % (0 in the form = max charge power)."""
         return float(self._opt(CONF_CHARGE_FULL_KW) or 0) or float(self._opt(CONF_MAX_CHARGE))
 
+    def real_soc_pct(self) -> float | None:
+        """The real battery's state of charge in %.
+
+        In deep sleep the battery reports nothing (unknown) but its charge does not change, so
+        the last known value is used for up to SOC_KEEP_H hours. Without it the card and the
+        plan fell back to the virtual battery while the real one slept.
+        """
+        if not self._opt(CONF_SOC_ENTITY):
+            return None
+        pct = self._float_state(self._opt(CONF_SOC_ENTITY))
+        now = dt_util.now()
+        if pct is not None:
+            self.state["last_soc"] = {"pct": pct, "t": now.isoformat()}
+            return pct
+        last = self.state.get("last_soc") or {}
+        t = _parse_time(last.get("t"))
+        if t is None or now - t > timedelta(hours=SOC_KEEP_H):
+            return None
+        return float(last["pct"])
+
+    def real_soc_since(self) -> str | None:
+        """When the state of charge was last reported, if the value in use is an old one."""
+        if not self._opt(CONF_SOC_ENTITY) or self._float_state(self._opt(CONF_SOC_ENTITY)) is not None:
+            return None
+        return (self.state.get("last_soc") or {}).get("t") if self.real_soc_pct() is not None else None
+
     def real_soc_kwh(self) -> float | None:
-        pct = self._float_state(self._opt(CONF_SOC_ENTITY)) if self._opt(CONF_SOC_ENTITY) else None
+        pct = self.real_soc_pct()
         if pct is None:
             return None
         return max(0.0, min(1.0, pct / 100)) * self.params.capacity_kwh
@@ -313,7 +339,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return cmd
         if not filling and self._battery_asleep():
             return cmd
-        soc = self._float_state(self._opt(CONF_SOC_ENTITY)) if self._opt(CONF_SOC_ENTITY) else None
+        soc = self.real_soc_pct()
         if soc is None:
             return cmd
         now = dt_util.now()
@@ -602,7 +628,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         ctl = self.state["control"]
         now = dt_util.now()
         until = _parse_time(ctl.get("wake_until"))
-        soc = self._float_state(self._opt(CONF_SOC_ENTITY)) if self._opt(CONF_SOC_ENTITY) else None
+        soc = self.real_soc_pct()
         above = soc is None or soc > float(self._opt(CONF_MIN_SOC)) + 1
         if not above or not self._battery_asleep():
             if until is not None:
@@ -681,7 +707,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.state["control"].pop("wake_until", None)
         self.state["control"].pop("wake_done", None)
         if value == "stop":
-            soc = self._float_state(self._opt(CONF_SOC_ENTITY)) if self._opt(CONF_SOC_ENTITY) else None
+            soc = self.real_soc_pct()
             if soc is not None:
                 # Fixed for the whole stop, otherwise it would follow the state of charge down
                 self.state["control"]["manual_pct"] = max(int(round(float(self._opt(CONF_MIN_SOC)))), int(soc) - 1)
@@ -711,7 +737,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.state.pop("sleep_hold", None)
             return cmd
         else:
-            soc = self._float_state(self._opt(CONF_SOC_ENTITY)) if self._opt(CONF_SOC_ENTITY) else None
+            soc = self.real_soc_pct()
             reserve = float(self._opt(CONF_MIN_SOC))
             if soc is None or soc - 1 <= reserve:
                 return cmd   # no real state of charge, or nothing to hold above the reserve
@@ -784,7 +810,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.state.pop("save_hold", None)
             return cmd
         else:
-            soc = self._float_state(self._opt(CONF_SOC_ENTITY)) if self._opt(CONF_SOC_ENTITY) else None
+            soc = self.real_soc_pct()
             reserve = float(self._opt(CONF_MIN_SOC))
             if soc is None or soc - 1 <= reserve:
                 return cmd
@@ -1385,8 +1411,9 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "plan": self.state["plan"],
             "history": self.state["hours"],
             "current_action": cur["action"] if cur else None,
-            "real_soc_pct": self._float_state(self._opt(CONF_SOC_ENTITY)) if self._opt(CONF_SOC_ENTITY) else None,
+            "real_soc_pct": self.real_soc_pct(),
             "real_saving_today": days.get(today.isoformat(), {}).get("real"),
+            "real_soc_since": self.real_soc_since(),
             "real_soc_kwh": None if (rk := self.real_soc_kwh()) is None else round(rk, 2),
             "real_saving_month": (round(sum(v["real"] for k, v in days.items() if k.startswith(ym) and "real" in v), 2)
                                   if any("real" in v for k, v in days.items() if k.startswith(ym)) else None),

@@ -108,6 +108,7 @@ STALE_IMBALANCE = 1.3    # least heaviest/average phase assumed when estimating 
 WAKE_VOLTAGE_V = 50.0    # battery voltage under this = disconnected in standby (APX: 23 V asleep, 74 V awake)
 WAKE_STALE_S = 180       # or its power has not reported for this long
 WAKE_MAX_S = 120         # "Använd batteriet" wakes it with Battery first for at most this long
+SOC_KEEP_H = 24          # the last known real state of charge is used this long while the battery sleeps (unknown)
 CAR_WINDOW_S = 600       # the car charges when its meter rose CAR_MIN_KWH within this window
 CAR_MIN_KWH = 0.1
 FILL_MIN_KW = 1.0        # charge the battery while the car pauses only with at least this much room
