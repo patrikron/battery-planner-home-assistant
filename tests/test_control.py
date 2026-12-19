@@ -465,3 +465,74 @@ async def test_wakes_the_battery_when_a_hold_ends(hass):
     assert coord._command.priority == LOAD_FIRST
     if coord._wake_unsub:
         coord._wake_unsub()
+
+
+async def test_car_target_field_and_charging_outside_the_plan(hass):
+    entry, _svc = await _setup(hass, "av")
+    hass.states.async_set("sensor.car_soc", "60")
+    hass.states.async_set("sensor.car_target", "100")
+    hass.states.async_set("binary_sensor.car_plug", "unknown")      # often unknown in practice
+    hass.states.async_set("sensor.car_e", "100.0")
+    hass.config_entries.async_update_entry(entry, options={
+        **entry.data, "car_soc_entity": "sensor.car_soc", "car_target_entity": "sensor.car_target",
+        "car_plug_entity": "binary_sensor.car_plug", "car_energy_entity": "sensor.car_e", "car_target_pct": 70})
+    await hass.async_block_till_done()
+    coord = hass.data[DOMAIN][entry.entry_id]
+    now_h = dt_util.now().replace(minute=0, second=0, microsecond=0)
+    hist = {now_h - timedelta(hours=i): {"imp": 1.0, "exp": 0.0, "heat": 0.0, "out": None, "fire": None}
+            for i in range(1, 24 * 28)}
+    hist_patch = patch("custom_components.battery_planner.coordinator.BatteryPlannerCoordinator._history",
+                       return_value=hist)
+    with hist_patch:
+        await coord.async_refresh()
+    car = hass.states.get("sensor.batteriplanerare_plan").attributes["elbil"]
+    assert car["mal"] == 70 and car["inkopplad"] is False and car["planerat_kwh"] == 0
+
+    # The charger starts (another app chose this hour): plan again with the car as load
+    with patch.object(coord, "async_request_refresh") as refresh:
+        hass.states.async_set("sensor.car_e", "100.3")
+        await hass.async_block_till_done()
+    assert refresh.called
+    with hist_patch:
+        await coord.async_refresh()
+    car = hass.states.get("sensor.batteriplanerare_plan").attributes["elbil"]
+    assert car["inkopplad"] is True and car["laddar_nu_kw"] > 0
+    assert car["perioder"] and dt_util.parse_datetime(car["perioder"][0]["start"]) == now_h
+    assert car["behov_kwh"] == round(10 / 100 * 77.4 / 0.9, 1)
+
+
+async def test_charges_the_battery_while_the_car_pauses(hass):
+    entry, _svc = await _setup(hass, CONTROL_GRID_CHARGE)
+    hass.states.async_set("sensor.car_e", "100.0")
+    hass.config_entries.async_update_entry(entry, options={
+        **entry.data, "soc_entity": "sensor.soc", "car_energy_entity": "sensor.car_e",
+        "phase_current_entities": ["sensor.l1", "sensor.l2", "sensor.l3"]})
+    await hass.async_block_till_done()
+    coord = hass.data[DOMAIN][entry.entry_id]
+    hass.states.async_set("sensor.soc", "40")
+    hass.states.async_set(f"sensor.{P}_battery_voltage", "74.6")
+    now_h = dt_util.now().replace(minute=0, second=0, microsecond=0)
+    row = {"grid_charge": 0.0, "solar_charge": 0.0, "to_load": 0.0, "to_grid": 0.0, "load": 1.0,
+           "soc_end": 12.0, "action": "idle"}
+    coord.state["plan"] = [{**row, "start": now_h.isoformat(), "price": 1.0},
+                           {**row, "start": (now_h + timedelta(hours=1)).isoformat(), "price": 1.5, "grid_charge": 6.0},
+                           {**row, "start": (now_h + timedelta(hours=2)).isoformat(), "price": 0.5, "grid_charge": 3.0}]
+    coord._car_info = {"perioder": [{"start": now_h.isoformat(), "end": (now_h + timedelta(hours=1)).isoformat(), "kwh": 8.0}]}
+    coord.guard.room_kw = 7.0
+
+    # The plan gave the car this hour but it stands still: the battery takes the room
+    cmd = coord._fill_while_car_pauses(Command())
+    assert cmd.priority == BATTERY_FIRST and cmd.reason == "laddar medan bilen pausar"
+    assert cmd.stop_pct == 60          # 40 % + the 6 kWh bought later at a higher price (not the cheaper 3)
+    assert cmd.charge_kw == 5.0        # the battery's max charge, under the room minus the margin
+
+    # Too little room, the battery asleep, or the car charging: nothing
+    coord.guard.room_kw = 1.2
+    assert coord._fill_while_car_pauses(Command()).priority == LOAD_FIRST
+    coord.guard.room_kw = 7.0
+    hass.states.async_set(f"sensor.{P}_battery_voltage", "23.5")
+    assert coord._fill_while_car_pauses(Command()).priority == LOAD_FIRST
+    hass.states.async_set(f"sensor.{P}_battery_voltage", "74.6")
+    hass.states.async_set("sensor.car_e", "100.4")
+    await hass.async_block_till_done()
+    assert coord._fill_while_car_pauses(Command()).priority == LOAD_FIRST
