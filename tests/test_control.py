@@ -554,3 +554,15 @@ async def test_keeps_the_last_state_of_charge_while_the_battery_sleeps(hass):
     assert coord.data["real_soc_pct"] == 81
     coord.state["last_soc"]["t"] = (dt_util.now() - timedelta(hours=25)).isoformat()
     assert coord.real_soc_pct() is None       # too old to trust
+
+
+async def test_virtual_battery_follows_the_real_one_in_control_mode(hass):
+    entry, _svc = await _setup(hass, CONTROL_GRID_CHARGE)
+    hass.config_entries.async_update_entry(entry, options={**entry.data, "soc_entity": "sensor.soc"})
+    await hass.async_block_till_done()
+    coord = hass.data[DOMAIN][entry.entry_id]
+    coord.state["stock"] = {"kwh": 10.0, "value": 20.0}    # 2 kr/kWh
+    hass.states.async_set("sensor.soc", "50")
+    await coord.async_refresh()
+    assert coord.state["soc"] == 15.0
+    assert coord.state["stock"]["kwh"] == 12.0 and abs(coord.state["stock"]["value"] - 24.0) < 1e-9
