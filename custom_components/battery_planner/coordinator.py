@@ -1121,7 +1121,10 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.state["control"]["manual"] = None   # "Ladda billigt" is done when the battery is full
             manual = None
         tv = self._terminal_value(price, bp, manual == "charge")
-        days = [dt_util.as_local(t).date() for t in horizon]   # "Minsta vinst" also per day of use
+        # "Minsta vinst" also per day of use, but only when a kept battery can be held still and
+        # asleep ("Spara billig el" or "Ladda billigt"); otherwise Load first uses it anyway.
+        days = ([dt_util.as_local(t).date() for t in horizon]
+                if self._opt(CONF_SAVE_CHEAP) or manual == "charge" else None)
         result = None
         if manual == "charge":
             # The plan fills the battery in the cheapest known hours and keeps the energy
@@ -1150,7 +1153,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 first = sell_hour(soc_now, price[0], sell[0], load[0], surplus[0], bp, share)
             rest = await self.hass.async_add_executor_job(
                 partial(optimize, price[1:], sell[1:], load[1:], surplus[1:], room[1:], first.soc_end, bp, tv,
-                        days=days[1:])
+                        days=days[1:] if days else None)
             )
             for k, hp in enumerate(rest.hours, start=1):
                 hp.index = k
