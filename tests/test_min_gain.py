@@ -45,3 +45,17 @@ def test_saved_value_keeps_cheap_energy_for_later():
     assert keep.hours[-1].soc_end > 20
     plain = optimize(price, sell, load, surplus, room, 3.0, _bp())
     assert plain.hours[-1].soc_end < 5
+
+
+def test_small_use_gain_keeps_the_battery_that_day():
+    # Day 1: one hour a bit dearer than the value of kept energy; day 2: much dearer
+    price = [2.0] * 16 + [2.6] + [2.0] * 7 + [2.0] * 16 + [4.0] * 4 + [2.0] * 4
+    n = len(price)
+    sell, load, surplus, room = [0.3] * n, [1.5] * n, [0.0] * n, [0.0] * n
+    days = [0] * 24 + [1] * 24
+    plain = optimize(price, sell, load, surplus, room, 20.0, _bp(), 2.0)
+    assert sum(h.to_load for h in plain.hours[:24]) > 0.5           # without a limit it uses day 1's hour
+    gated = optimize(price, sell, load, surplus, room, 20.0, _bp(min_grid_gain=3), 2.0, days=days)
+    assert sum(h.to_load for h in gated.hours[:24]) == 0            # day 1 gains too little: kept
+    assert sum(h.to_load for h in gated.hours[24:]) > 3             # day 2 pays: used
+    assert [d["dag"] for d in gated.use_skipped] == ["0"] and gated.use_skipped[0]["vinst"] < 3

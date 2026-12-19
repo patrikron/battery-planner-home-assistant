@@ -77,6 +77,7 @@ class PlanResult:
     total_cost_without: float = 0.0
     grid_gain: float | None = None  # kr the plan's grid charging gains over charging only from the sun
     grid_skipped: bool = False      # grid charging was left out because it gained less than bp.min_grid_gain
+    use_skipped: list = field(default_factory=list)   # days the battery is kept: using it gained too little
 
     @property
     def saving(self) -> float:
@@ -133,7 +134,7 @@ def hour_idle(price: float, bp: BatteryParams, soc_start: float, soc_end: float,
 
 
 def _transition(a: float, b: float, h: int, price, sell, load, surplus, grid_room, bp: BatteryParams,
-                export_cap=None):
+                export_cap=None, no_discharge=None):
     """Cost of moving from soc a to soc b during hour h. Returns (cost, detail) or None if infeasible."""
     p, s, L, S = price[h], sell[h], load[h], surplus[h]
     base = L * p - S * s
@@ -149,6 +150,8 @@ def _transition(a: float, b: float, h: int, price, sell, load, surplus, grid_roo
         cost = base + grid * p + solar * s + idle_cost(p, bp)  # charging: awake
         return cost, (grid, solar, 0.0, 0.0)
     if delta < -1e-9:
+        if no_discharge is not None and no_discharge[h]:
+            return None   # the battery is kept this day: using it gains too little
         delivered = -delta * bp.eff_discharge
         if delivered > bp.max_discharge_kw + 1e-9:
             return None
@@ -178,7 +181,7 @@ def saved_value(typical_price: float, bp: BatteryParams) -> float:
 
 
 def optimize(price, sell, load, surplus, grid_room, soc0: float, bp: BatteryParams,
-             terminal_value: float | None = None, export_cap=None) -> PlanResult:
+             terminal_value: float | None = None, export_cap=None, days=None, no_discharge=None) -> PlanResult:
     """Return the cost-minimising plan for the horizon.
 
     terminal_value: kr per kWh left in the battery at the end of the horizon.
@@ -201,11 +204,13 @@ def optimize(price, sell, load, surplus, grid_room, soc0: float, bp: BatteryPara
     if terminal_value is None:
         terminal_value = default_terminal_value(price, bp)
     if bp.min_grid_gain > 0:
-        return _with_min_gain(price, sell, load, surplus, grid_room, soc0, bp, terminal_value, export_cap)
+        return _with_min_gain(price, sell, load, surplus, grid_room, soc0, bp, terminal_value, export_cap,
+                              days, no_discharge)
     if export_cap is None and bp.allow_export and bp.sell_buffer > 0:
         hi_load = [l * (1 + bp.sell_buffer) for l in load]
         hi_room = [max(0.0, r - (hl - l)) for r, l, hl in zip(grid_room, load, hi_load)]
-        cautious = optimize(price, sell, hi_load, surplus, hi_room, soc0, bp, terminal_value, export_cap=[INF_CAP] * n)
+        cautious = optimize(price, sell, hi_load, surplus, hi_room, soc0, bp, terminal_value, export_cap=[INF_CAP] * n,
+                            no_discharge=no_discharge)
         # One state of charge step of slack: rounding to steps can force a little export.
         export_cap = [hp.to_grid + step for hp in cautious.hours]
 
@@ -226,7 +231,7 @@ def optimize(price, sell, load, surplus, grid_room, soc0: float, bp: BatteryPara
             for j, b in enumerate(levels):
                 if b - a > max_up + 1e-9 or a - b > max_down + 1e-9:
                     continue
-                t = _transition(a, b, h, price, sell, load, surplus, grid_room, bp, export_cap)
+                t = _transition(a, b, h, price, sell, load, surplus, grid_room, bp, export_cap, no_discharge)
                 if t is None:
                     continue
                 c = t[0] + value[j]
@@ -246,7 +251,7 @@ def optimize(price, sell, load, surplus, grid_room, soc0: float, bp: BatteryPara
     for h in range(n):
         j = choice[h][i]
         a, b = levels[i], levels[j]
-        t = _transition(a, b, h, price, sell, load, surplus, grid_room, bp, export_cap)
+        t = _transition(a, b, h, price, sell, load, surplus, grid_room, bp, export_cap, no_discharge)
         cost, (grid, solar, to_load, to_grid) = t if t else (0.0, (0, 0, 0, 0))
         base = load[h] * price[h] - surplus[h] * sell[h]
         hp = HourPlan(h, a, b, grid, solar, to_load, to_grid, cost, base)
@@ -257,28 +262,50 @@ def optimize(price, sell, load, surplus, grid_room, soc0: float, bp: BatteryPara
     return result
 
 
-def _with_min_gain(price, sell, load, surplus, grid_room, soc0, bp, terminal_value, export_cap) -> PlanResult:
-    """Keep the plan's grid charging only when it gains at least ``bp.min_grid_gain`` kr.
+def _with_min_gain(price, sell, load, surplus, grid_room, soc0, bp, terminal_value, export_cap,
+                   days=None, no_discharge=None) -> PlanResult:
+    """Keep the plan's grid charging only when it gains at least ``bp.min_grid_gain`` kr, and
+    with ``days`` (a day key per hour) use the battery on a day only when that gains as much.
 
-    The gain is the plan's cost (with the energy left at the end valued at ``terminal_value``)
-    compared with the best plan that charges only from the sun. Losses, the battery's own
-    consumption and wear are part of both costs.
+    A gain is the plan's cost (with the energy left at the end valued at ``terminal_value``)
+    compared with the best plan without it: charging only from the sun, or keeping the battery
+    that day. Losses, the battery's own consumption and wear are part of both costs.
     """
     bp0 = replace(bp, min_grid_gain=0.0)
-    plan = optimize(price, sell, load, surplus, grid_room, soc0, bp0, terminal_value, export_cap)
-    if not any(hp.grid_charge > 0.05 for hp in plan.hours):
-        return plan
-    sun = optimize(price, sell, load, surplus, [0.0] * len(price), soc0, bp0, terminal_value, export_cap)
+
+    def run(room, nd):
+        return optimize(price, sell, load, surplus, room, soc0, bp0, terminal_value, export_cap, no_discharge=nd)
 
     def total(r: PlanResult) -> float:
         end = r.hours[-1].soc_end if r.hours else soc0
         return r.total_cost - (end - bp.lo) * terminal_value
 
-    gain = total(sun) - total(plan)
-    if gain < bp.min_grid_gain:
-        sun.grid_gain, sun.grid_skipped = gain, True
-        return sun
+    nd = list(no_discharge) if no_discharge is not None else [False] * len(price)
+    room = grid_room
+    plan = run(room, nd)
+    gain = None
+    if any(hp.grid_charge > 0.05 for hp in plan.hours):
+        sun = run([0.0] * len(price), nd)
+        gain = total(sun) - total(plan)
+        if gain < bp.min_grid_gain:
+            room, plan = [0.0] * len(price), sun
+    skipped_use = []
+    if days is not None:
+        for d in dict.fromkeys(days):
+            hrs = [k for k, dk in enumerate(days) if dk == d]
+            if sum(plan.hours[k].to_load + plan.hours[k].to_grid for k in hrs) <= 0.05:
+                continue
+            trial = list(nd)
+            for k in hrs:
+                trial[k] = True
+            keep = run(room, trial)
+            use_gain = total(keep) - total(plan)
+            if use_gain < bp.min_grid_gain:
+                plan, nd = keep, trial
+                skipped_use.append({"dag": str(d), "vinst": round(use_gain, 2)})
     plan.grid_gain = gain
+    plan.grid_skipped = gain is not None and gain < bp.min_grid_gain
+    plan.use_skipped = skipped_use
     return plan
 
 

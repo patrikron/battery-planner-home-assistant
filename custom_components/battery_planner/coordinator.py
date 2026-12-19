@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from functools import partial
 import math
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -1106,16 +1107,17 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.state["control"]["manual"] = None   # "Ladda billigt" is done when the battery is full
             manual = None
         tv = self._terminal_value(price, bp, manual == "charge")
+        days = [dt_util.as_local(t).date() for t in horizon]   # "Minsta vinst" also per day of use
         result = None
         if manual == "charge":
             # The plan fills the battery in the cheapest known hours and keeps the energy
             result = await self.hass.async_add_executor_job(
-                optimize, price, sell, load, surplus, room, soc_now, bp, tv
+                partial(optimize, price, sell, load, surplus, room, soc_now, bp, tv, days=days)
             )
         if manual and manual != "charge":
             # A planned grid charge ends "Stoppa"/"Använd batteriet", so the new energy is used as planned
             result = await self.hass.async_add_executor_job(
-                optimize, price, sell, load, surplus, room, soc_now, bp, tv
+                partial(optimize, price, sell, load, surplus, room, soc_now, bp, tv, days=days)
             )
             if result.hours and result.hours[0].grid_charge >= MIN_GRID_KWH:
                 self.state["control"]["manual"] = None
@@ -1133,7 +1135,8 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 share = float(self.state["sell_now"].get("share", 1.0))
                 first = sell_hour(soc_now, price[0], sell[0], load[0], surplus[0], bp, share)
             rest = await self.hass.async_add_executor_job(
-                optimize, price[1:], sell[1:], load[1:], surplus[1:], room[1:], first.soc_end, bp, tv
+                partial(optimize, price[1:], sell[1:], load[1:], surplus[1:], room[1:], first.soc_end, bp, tv,
+                        days=days[1:])
             )
             for k, hp in enumerate(rest.hours, start=1):
                 hp.index = k
@@ -1143,7 +1146,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 bp = replace(bp, allow_export=True)  # so the expected saving counts the sale
         elif result is None:
             result = await self.hass.async_add_executor_job(
-                optimize, price, sell, load, surplus, room, soc_now, bp, tv
+                partial(optimize, price, sell, load, surplus, room, soc_now, bp, tv, days=days)
             )
         self.state["plan"] = [
             {
@@ -1372,8 +1375,10 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "saving_total": round(sum(sav.values()), 2),
             "saving_daily": sav,
             "planned_saving": round(result.saving, 2),
-            "grid_gain": None if result.grid_gain is None else {
-                "vinst": round(result.grid_gain, 2), "grans": self.params.min_grid_gain, "hoppad": result.grid_skipped,
+            "grid_gain": None if result.grid_gain is None and not result.use_skipped else {
+                "vinst": None if result.grid_gain is None else round(result.grid_gain, 2),
+                "grans": self.params.min_grid_gain, "hoppad": result.grid_skipped,
+                "sparade_dagar": result.use_skipped,
             },
             "saving_tomorrow_fc": None if getattr(self, "_saving_tomorrow", None) is None
             else round(self._saving_tomorrow, 2),
