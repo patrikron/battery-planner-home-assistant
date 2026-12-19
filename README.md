@@ -192,7 +192,7 @@ type: custom:battery-planner-card
 
 Valfria inställningar: `title`, `hours` (antal timmar i diagrammet, standard 24), `collapsed` (standard `true`: allt under raden "Laddar …, används …" fälls ihop bakom "Visa mer"; sätt `false` för att alltid visa allt) och egna entiteter (`entity`, `soc_entity`, `soc_kwh_entity`, `today_entity`, `month_entity`, `error_entity`).
 
-Kortet visar laddnivå, vad batteriet gör nu, besparing idag och denna månad, ett diagram med elpris, planerad laddning (cyan), urladdning (amber) och laddnivå (vit linje), samt nästa planerade händelser.
+Kortet visar laddnivå, vad batteriet gör nu, besparing idag och denna månad, ett diagram med elpris, planerad laddning (cyan), urladdning (amber) och laddnivå (vit linje), samt nästa planerade händelser. Tryck på "beräknat" under "Sparat idag" (eller "Beräknad besparing imorgon" under fliken Imorgon) för att se vad den beräknade besparingen består av: el till huset och såld, kostnad för laddning, slitage, egenförbrukning, värdet av el som sparas i batteriet och förlusterna.
 
 ### Insiktskortet
 

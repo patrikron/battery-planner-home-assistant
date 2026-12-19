@@ -60,3 +60,5 @@ async def test_setup_and_plan(hass):
     assert state is not None and state.state in ("Laddar", "Levererar", "Väntar")
     assert hass.states.get("sensor.batteriplanerare_virtuell_laddniva") is not None
     assert state.attributes["beraknad_besparing_idag"] == coord.data["saving_today_fc"]
+    detail = state.attributes["berakning"]
+    assert detail["idag"]["bokfort_kr"] is not None and "verkningsgrad_pct" in detail

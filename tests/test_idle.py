@@ -120,3 +120,21 @@ async def test_booked_hour_pays_for_idle(hass):
     c._book_finished_hours({t: {"imp": 1.0, "exp": 0.0, "heat": 0.0, "pv": None}}, {t: 2.0}, {t: 0.5}, bp)
     assert abs(c.state["savings"][day] - before) < 1e-9
     assert abs(c.state["days"][day]["idle"] - 0.5) < 1e-9
+
+
+def test_saving_breakdown_adds_up():
+    """The card's details box: the parts add up to the saving, split per day."""
+    bp = _bp(0.2)
+    surplus = [0.0, 2.0, 0.0, 0.0, 0.0, 0.0]
+    plan = optimize(PRICE, SELL, LOAD, surplus, ROOM, bp.lo, bp)
+    args = (plan.hours, bp.lo, 0.0, 0.0, PRICE, SELL, LOAD, surplus, ROOM, bp)
+    parts = [{}, {}]
+    total = expected_saving(*args, parts=parts, part_of=lambda k: 0 if k < 3 else 1)
+    assert abs(total - expected_saving(*args)) < 1e-9
+    assert abs(parts[0]["besparing_kr"] + parts[1]["besparing_kr"] - total) < 1e-9
+    for p in parts:
+        items = (p["till_huset_kr"] + p["salt_kr"] - p["natladdning_kr"] - p["sol_kr"]
+                 - p["slitage_kr"] - p["egenforbrukning_kr"] + p["lager_kr"])
+        assert abs(items - p["besparing_kr"]) < 1e-9
+    assert parts[0]["natladdning_kwh"] + parts[0]["sol_kwh"] > 0
+    assert parts[1]["till_huset_kwh"] > 0 and parts[1]["vaken_h"] > 0

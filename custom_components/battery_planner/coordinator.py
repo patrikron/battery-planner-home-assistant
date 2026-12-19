@@ -564,6 +564,20 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return Command(hold_stop_pct=pct, reason=f"batteriet stoppat för hand (stopp {pct} %)")
         return Command(discharge_pct=100, reason="batteriet används för hand")
 
+    def _saving_breakdown(self, booked_today: float) -> dict:
+        """The estimated saving today and tomorrow split up, for the card's details box."""
+        parts = getattr(self, "_saving_parts", None) or [{}, {}]
+        bp = self.params
+
+        def rounded(p: dict) -> dict:
+            return {k: round(v, 2) for k, v in p.items()}
+
+        out = {"idag": {**rounded(parts[0]), "bokfort_kr": round(booked_today, 2)},
+               "imorgon": rounded(parts[1]) if getattr(self, "_saving_tomorrow", None) is not None else None,
+               "egenforbrukning_w": round(bp.idle_kw * 1000), "slitage_kr_kwh": bp.wear_cost,
+               "verkningsgrad_pct": round(100 * bp.eff_charge * bp.eff_discharge)}
+        return out
+
     # ---------- waking a sleeping battery ----------
     def _battery_asleep(self) -> bool:
         """Is the battery in standby? A Growatt APX in deep standby reports about 23 V
@@ -1169,20 +1183,25 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # The rest of today as the plan expects it, booked the same way as finished hours
         n = sum(1 for t in horizon if t.date() == now_h.date())
         stock = self.state["stock"]
+        tomorrow = now_h.date() + timedelta(days=1)
+        m = sum(1 for t in horizon if t.date() == tomorrow)
+        whole = m >= 23   # 23 or 25 hours on daylight saving days
+        self._saving_parts = [{}, {}]
         self._saving_rest_today = expected_saving(
             result.hours[:n], soc_virtual, stock["kwh"], stock["value"],
             price[:n], sell[:n], load[:n], surplus[:n], room[:n], bp,
+            parts=self._saving_parts, part_of=lambda k: 0,
         )
         # Tomorrow as the plan expects it, once the whole day is in the horizon. The saving is
         # cumulative, so tomorrow is the first n + m hours minus the rest of today.
-        tomorrow = now_h.date() + timedelta(days=1)
-        m = sum(1 for t in horizon if t.date() == tomorrow)
         self._saving_tomorrow = None
-        if m >= 23:  # 23 or 25 hours on daylight saving days
+        if whole:
             k = n + m
+            self._saving_parts[1] = {}
             self._saving_tomorrow = expected_saving(
                 result.hours[:k], soc_virtual, stock["kwh"], stock["value"],
                 price[:k], sell[:k], load[:k], surplus[:k], room[:k], bp,
+                parts=self._saving_parts, part_of=lambda i: 1 if i >= n else None,
             ) - self._saving_rest_today
         # Snapshot of the day's forecast, taken at the first plan after midnight
         today = now_h.date().isoformat()
@@ -1384,6 +1403,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             else round(self._saving_tomorrow, 2),
             "sell_now": self.sell_now_active,
             "saving_today_fc": round(sav.get(today.isoformat(), 0.0) + getattr(self, "_saving_rest_today", 0.0), 2),
+            "saving_parts": self._saving_breakdown(sav.get(today.isoformat(), 0.0)),
             "forecast_error_pct": err_pct,
             "correction": self.state["correction"],
             "heating": getattr(self, "_heat_info", {}),
