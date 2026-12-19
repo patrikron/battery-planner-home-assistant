@@ -349,11 +349,14 @@ def manual_hour(soc: float, price: float, sell: float, load: float, surplus: flo
 
 
 def apply_hour(planned: HourPlan, soc: float, price: float, sell: float, load: float, surplus: float,
-               grid_room: float, bp: BatteryParams):
+               grid_room: float, bp: BatteryParams, detail: dict | None = None):
     """Simulate one real hour: follow the planned action as far as reality allows.
 
-    Returns (new_soc, cost_with_battery, cost_without_battery).
+    Returns (new_soc, cost_with_battery, cost_without_battery). With ``detail`` the energy is
+    also written there: ``grid``/``solar`` (charged) and ``to_load``/``to_grid`` (delivered).
     """
+    if detail is not None:
+        detail.update(grid=0.0, solar=0.0, to_load=0.0, to_grid=0.0)
     base = load * price - surplus * sell
     lo, hi = bp.lo, bp.hi
     if planned.action == "charge":
@@ -365,8 +368,10 @@ def apply_hour(planned: HourPlan, soc: float, price: float, sell: float, load: f
         drawn = solar + grid
         soc += drawn * bp.eff_charge
         cost = base + grid * price + solar * sell
+        if detail is not None:
+            detail.update(grid=grid, solar=solar)
         if planned.load_first and planned.grid_charge <= 0.05:
-            soc, cost = _cover_shortfall(soc, cost, price, load, bp)
+            soc, cost = _cover_shortfall(soc, cost, price, load, bp, detail)
         return soc, cost, base
     if planned.action == "discharge":
         avail = (soc - lo) * bp.eff_discharge
@@ -382,21 +387,25 @@ def apply_hour(planned: HourPlan, soc: float, price: float, sell: float, load: f
         to_load = min(to_load, delivered)
         to_grid = delivered - to_load
         soc -= delivered / bp.eff_discharge
+        if detail is not None:
+            detail.update(to_load=to_load, to_grid=to_grid)
         return soc, base - to_load * price - to_grid * sell + delivered * bp.wear_cost, base
     # idle: in an hour the plan expected the sun to cover, the inverter runs Load first,
     # so the battery covers whatever the sun does not (clouds, higher load)
     if planned.load_first:
-        soc, cost = _cover_shortfall(soc, base, price, load, bp)
+        soc, cost = _cover_shortfall(soc, base, price, load, bp, detail)
         return soc, cost, base
     return soc, base, base
 
 
-def _cover_shortfall(soc: float, cost: float, price: float, load: float, bp: BatteryParams):
+def _cover_shortfall(soc: float, cost: float, price: float, load: float, bp: BatteryParams, detail=None):
     """Let the battery supply the house's import, as Load first would, down to the reserve."""
     avail = max(0.0, (soc - bp.lo) * bp.eff_discharge)
     delivered = max(0.0, min(load, avail, bp.max_discharge_kw))
     if delivered <= 0:
         return soc, cost
+    if detail is not None:
+        detail["to_load"] = detail.get("to_load", 0.0) + delivered
     return soc - delivered / bp.eff_discharge, cost - delivered * price + delivered * bp.wear_cost
 
 
@@ -446,7 +455,8 @@ def stock_step(kwh: float, value: float, new_kwh: float, charge_cost: float) -> 
 
 
 def expected_saving(hours: list[HourPlan], soc0: float, stock_kwh: float, stock_value: float,
-                    price, sell, load, surplus, grid_room, bp: BatteryParams) -> float:
+                    price, sell, load, surplus, grid_room, bp: BatteryParams,
+                    parts: list[dict] | None = None, part_of=None) -> float:
     """Saving the plan is expected to book over ``hours``, counted like the real booking.
 
     Each hour is run through ``apply_hour()`` with the forecast load and surplus, and the
@@ -454,14 +464,39 @@ def expected_saving(hours: list[HourPlan], soc0: float, stock_kwh: float, stock_
     the day's booked saving. The battery's own consumption is taken off every hour it is awake
     (``hour_idle()``). ``price``/``sell``/``load``/``surplus``/``grid_room`` are lists with one
     value per hour in ``hours``.
+
+    With ``parts`` (a list of dicts) and ``part_of`` (hour index -> index in ``parts``) the
+    saving is also split up per part: what the battery gave the house and sold, what charging
+    cost, wear, the battery's own consumption, the change in the stored energy's value and the
+    energy lost to the efficiency. The items add up to the part's saving.
     """
     soc, total = soc0, 0.0
     kwh, value = stock_kwh, stock_value
     for k, hp in enumerate(hours):
         before = soc
+        det = {} if parts is not None else None
         soc, cost_with, cost_without = apply_hour(
-            hp, soc, price[k], sell[k], load[k], surplus[k], grid_room[k], bp
+            hp, soc, price[k], sell[k], load[k], surplus[k], grid_room[k], bp, det
         )
         kwh, value, d_value = stock_step(kwh, value, soc - bp.lo, cost_with - cost_without)
-        total += cost_without - cost_with + d_value - hour_idle(price[k], bp, before, soc)
+        idle = hour_idle(price[k], bp, before, soc)
+        saving = cost_without - cost_with + d_value - idle
+        total += saving
+        if det is not None and (j := part_of(k)) is not None:
+            p = parts[j]
+            out = det["to_load"] + det["to_grid"]
+            add = {
+                "till_huset_kwh": det["to_load"], "till_huset_kr": det["to_load"] * price[k],
+                "salt_kwh": det["to_grid"], "salt_kr": det["to_grid"] * sell[k],
+                "natladdning_kwh": det["grid"], "natladdning_kr": det["grid"] * price[k],
+                "sol_kwh": det["solar"], "sol_kr": det["solar"] * sell[k],
+                "slitage_kr": out * bp.wear_cost,
+                "vaken_h": 1.0 if idle > 0 else 0.0, "egenforbrukning_kr": idle,
+                "lager_kr": d_value,
+                "forlust_kwh": (det["grid"] + det["solar"]) * (1 - bp.eff_charge)
+                + out * (1 / bp.eff_discharge - 1),
+                "besparing_kr": saving,
+            }
+            for key, v in add.items():
+                p[key] = p.get(key, 0.0) + v
     return total

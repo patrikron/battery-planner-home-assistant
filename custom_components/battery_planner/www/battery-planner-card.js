@@ -17,7 +17,7 @@
  * type: custom:battery-planner-health-card     solprognosens källa och batteriets slitage
  * entity: sensor.batteriplanerare_plan   (valfri, standard)
  */
-const CARD_VERSION = "0.17.0";
+const CARD_VERSION = "0.18.0";
 
 const C = {
   bg: "var(--ha-card-background, var(--card-background-color, #14161b))",
@@ -209,6 +209,18 @@ class BatteryPlannerCard extends HTMLElement {
           return;
         }
         if (this._tipI !== null && this._tipI !== undefined && !(e.target.closest && e.target.closest(".tip"))) this._showTip(null);
+        // The estimated saving opens a box with what it is made of; a second tap closes it
+        const sv = e.target.closest && e.target.closest("[data-saving]");
+        if (sv) {
+          this._saving = this._saving === sv.dataset.saving ? null : sv.dataset.saving;
+          this._render();
+          return;
+        }
+        if (e.target.closest && e.target.closest("[data-close-saving]")) {
+          this._saving = null;
+          this._render();
+          return;
+        }
         // "Sälj nu" asks once more before it starts; stopping needs no confirmation
         const ask = e.target.closest && e.target.closest("[data-ask-sell]");
         if (ask) {
@@ -339,9 +351,10 @@ class BatteryPlannerCard extends HTMLElement {
         <div class="stats">
           ${this._ring(ringSoc)}
           <div class="kv"><div class="k">I batteriet</div><div class="v">${shownKwh !== null ? shownKwh.toLocaleString("sv-SE", { maximumFractionDigits: 1 }) + " kWh" : "–"}</div>${subSoc}${this._sleepHtml()}</div>
-          <div class="kv"><div class="k">Sparat idag</div><div class="v accent" title="${ctrl ? "Vad det riktiga batteriet sparade: elmätaren mot huset utan batteri" : "Det virtuella batteriets besparing"}">${fmtKr(todayShown)}</div>${todayFc !== undefined && todayFc !== null ? `<div class="fc" title="Sparat hittills plus det planen räknar med under resten av dagen">beräknat ${fmtKr(todayFc)}</div>` : ""}</div>
+          <div class="kv"><div class="k">Sparat idag</div><div class="v accent" title="${ctrl ? "Vad det riktiga batteriet sparade: elmätaren mot huset utan batteri" : "Det virtuella batteriets besparing"}">${fmtKr(todayShown)}</div>${todayFc !== undefined && todayFc !== null ? `<div class="fc link" data-saving="idag" role="button" tabindex="0" title="Tryck för detaljer: sparat hittills plus det planen räknar med under resten av dagen">beräknat ${fmtKr(todayFc)}</div>` : ""}</div>
           <div class="kv"><div class="k">Denna månad</div><div class="v">${fmtKr(monthShown)}</div></div>
         </div>
+        ${this._savingBox(st.attributes.berakning, todayFc, tomFc)}
         <div class="tabs" role="tablist">
           <button role="tab" data-view="next" class="${view === "next" ? "on" : ""}" aria-selected="${view === "next"}">Närmaste dygnet</button>
           <button role="tab" data-view="tomorrow" class="${view === "tomorrow" ? "on" : ""}" aria-selected="${view === "tomorrow"}">Imorgon${tom.length ? "" : " (inga priser än)"}</button>
@@ -362,7 +375,7 @@ class BatteryPlannerCard extends HTMLElement {
         </div>`}
         ${view === "history" ? "" : view === "tomorrow"
           ? (tom.length && tomFc !== undefined && tomFc !== null
-            ? `<div class="next" title="Det planen räknar med att spara imorgon, bokfört som en vanlig dag"><ha-icon icon="mdi:piggy-bank-outline"></ha-icon>Beräknad besparing imorgon: <b>${fmtKr(tomFc)}</b></div>`
+            ? `<div class="next link" data-saving="imorgon" role="button" tabindex="0" title="Tryck för detaljer: det planen räknar med att spara imorgon, bokfört som en vanlig dag"><ha-icon icon="mdi:piggy-bank-outline"></ha-icon>Beräknad besparing imorgon: <b>${fmtKr(tomFc)}</b><ha-icon class="chev" icon="mdi:information-outline"></ha-icon></div>`
             : "") + this._gridGain(st.attributes.natladdning_vinst) + this._daySchedule(tom)
           : `<div class="next"><ha-icon icon="mdi:clock-outline"></ha-icon>${nextEventText(plan)}</div>${this._gridGain(st.attributes.natladdning_vinst)}`}
         ${c.show_inverter && view === "next" ? this._inverter(st.attributes.styrning) : ""}
@@ -769,6 +782,41 @@ class BatteryPlannerCard extends HTMLElement {
     return out.join("");
   }
 
+  // What the estimated saving is made of (attribute "berakning"), today or tomorrow
+  _savingBox(b, todayFc, tomFc) {
+    const which = this._saving;
+    if (!which || !b) return "";
+    const p = b[which];
+    const kr = (v) => (v || 0).toLocaleString("sv-SE", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + " kr";
+    const signed = (v) => (v > 0.004 ? "+" : v < -0.004 ? "−" : "") + kr(Math.abs(v || 0));
+    const kwh = (v) => (v || 0).toLocaleString("sv-SE", { maximumFractionDigits: 1 }) + " kWh";
+    const head = which === "idag" ? "Beräknad besparing idag" : "Beräknad besparing imorgon";
+    if (!p) {
+      return `<div class="savebox"><div class="sbh"><b>${head}</b><span class="x" data-close-saving role="button" aria-label="Stäng">✕</span></div>
+        <div class="sbn">Ingen uppdelning än. Den räknas vid nästa planering.</div></div>`;
+    }
+    const row = (label, note, value, cls = "") =>
+      `<div class="sbr ${cls}"><span>${label}${note ? `<small>${note}</small>` : ""}</span><b>${value}</b></div>`;
+    const rows = [];
+    if (p.till_huset_kwh > 0.01) rows.push(row("Batteriet till huset", `${kwh(p.till_huset_kwh)} som annars köpts`, signed(p.till_huset_kr)));
+    if (p.salt_kwh > 0.01) rows.push(row("Sålt till nätet", kwh(p.salt_kwh), signed(p.salt_kr)));
+    if (p.natladdning_kwh > 0.01) rows.push(row("Laddning från nätet", kwh(p.natladdning_kwh), signed(-p.natladdning_kr)));
+    if (p.sol_kwh > 0.01) rows.push(row("Sol till batteriet", `${kwh(p.sol_kwh)} som annars sålts`, signed(-p.sol_kr)));
+    if (p.slitage_kr > 0.004) rows.push(row("Slitage", `${(b.slitage_kr_kwh || 0).toLocaleString("sv-SE")} kr per urladdad kWh`, signed(-p.slitage_kr)));
+    if (p.egenforbrukning_kr > 0.004) rows.push(row("Batteriets egen förbrukning", `vaket ${Math.round(p.vaken_h || 0)} h à ${b.egenforbrukning_w} W`, signed(-p.egenforbrukning_kr)));
+    if (Math.abs(p.lager_kr || 0) > 0.004) rows.push(row(
+      (p.lager_kr || 0) > 0 ? "El som sparas i batteriet" : "El ur batteriet, betald tidigare",
+      "räknas till vad den kostade att ladda", signed(p.lager_kr)));
+    if (!rows.length) rows.push(`<div class="sbn">Planen använder inte batteriet ${which === "idag" ? "resten av dagen" : "imorgon"}.</div>`);
+    const loss = p.forlust_kwh > 0.01
+      ? `<div class="sbn">Förluster i laddning och urladdning: ${kwh(p.forlust_kwh)} (verkningsgrad ${b.verkningsgrad_pct} % tur och retur). De finns redan med ovan.</div>` : "";
+    const sum = which === "idag"
+      ? row("Resten av dagen", "", signed(p.besparing_kr), "sum") + row("Bokfört hittills idag", "", signed(p.bokfort_kr)) + row("Beräknat idag", "", signed(todayFc), "sum total")
+      : row("Beräknat imorgon", "", signed(tomFc), "sum total");
+    return `<div class="savebox"><div class="sbh"><b>${head}</b><span class="x" data-close-saving role="button" aria-label="Stäng">✕</span></div>
+      ${rows.join("")}${sum}${loss}</div>`;
+  }
+
   _showTip(i) {
     const wrap = this.shadowRoot.querySelector(".chartwrap");
     const rows = this._rows || [];
@@ -797,6 +845,18 @@ class BatteryPlannerCard extends HTMLElement {
   _css() {
     return `
       ha-card { display:block; padding: 16px; color: ${C.text}; }
+      .link { cursor:pointer; }
+      .fc.link { text-decoration: underline dotted; text-underline-offset: 2px; }
+      .next.link .chev { --mdc-icon-size: 16px; opacity:.6; margin-left:4px; }
+      .savebox { margin: 4px 0 12px; padding: 10px 12px; border-radius: 10px; background: var(--secondary-background-color, rgba(127,127,127,.12)); font-size: 13px; }
+      .savebox .sbh { display:flex; justify-content:space-between; align-items:center; margin-bottom:6px; }
+      .savebox .x { cursor:pointer; opacity:.7; padding: 0 4px; }
+      .savebox .sbr { display:flex; justify-content:space-between; gap:12px; padding:3px 0; }
+      .savebox .sbr small { display:block; opacity:.65; font-size:11px; }
+      .savebox .sbr b { white-space:nowrap; font-weight:500; }
+      .savebox .sbr.sum { border-top: 1px solid rgba(127,127,127,.3); margin-top:4px; padding-top:6px; }
+      .savebox .sbr.total b { font-weight:700; }
+      .savebox .sbn { opacity:.7; font-size:12px; padding-top:6px; }
       .head { display:flex; justify-content:space-between; align-items:center; margin-bottom:12px; }
       .title { font-size:1.15em; font-weight:600; display:flex; align-items:center; gap:8px; }
       .badge { font-size:0.65em; font-weight:500; padding:2px 8px; border-radius:10px; border:1px solid ${C.muted}; color:${C.muted}; }
