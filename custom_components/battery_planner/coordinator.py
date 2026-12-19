@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import Any
@@ -31,6 +32,7 @@ from .const import (
     CONF_SOC_ENTITY, CONF_BATT_IN_ENTITY, CONF_BATT_OUT_ENTITY,
     CONF_PHASE_ENTITIES, CONF_PHASE_MARGIN, GUARD_HOLD_S, GUARD_RECOVER_S, GUARD_STEP_PCT, PHASE_CHECK_S, PHASE_STALE_S, STALE_IMBALANCE,
     WAKE_CHECK_S, WAKE_MAX_S, WAKE_STALE_S, WAKE_VOLTAGE_V, CAR_MIN_KWH, CAR_REPLAN_S, CAR_WINDOW_S,
+    FILL_CHECK_S, FILL_MARGIN_KW, FILL_MIN_KW,
     CONF_CONTROL_MODE, CONF_CONTROL_SLOT, CONF_INVERTER_PREFIX, CONF_CHARGE_FULL_KW, CONF_BATT_POWER_ENTITY,
     CONF_SLEEP_HOLD, CONF_SAVE_CHEAP,
 )
@@ -49,6 +51,7 @@ from .optimizer import (
 from .phase_guard import PhaseGuard, imbalance_factors, kw_to_phase_a, phase_a_to_kw, room_kwh
 
 _LOGGER = logging.getLogger(__name__)
+FILL_REASON = "laddar medan bilen pausar"
 
 
 def _hour(t: datetime) -> datetime:
@@ -248,6 +251,9 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if getattr(self, "_unsub_car", None):
             self._unsub_car()
             self._unsub_car = None
+        if getattr(self, "_unsub_fill", None):
+            self._unsub_fill()
+            self._unsub_fill = None
         if getattr(self, "_wake_unsub", None):
             self._wake_unsub()
             self._wake_unsub = None
@@ -279,6 +285,60 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._unsub_car = async_track_state_change_event(self.hass, [ent], self._on_car_energy)
         kwh = self._float_state(ent)
         self._car_samples = [(dt_util.utcnow(), kwh)] if kwh is not None else []
+        self._unsub_fill = async_track_time_interval(self.hass, self._check_fill, timedelta(seconds=FILL_CHECK_S))
+
+    async def _check_fill(self, _now=None) -> None:
+        """While the plan gives the car this hour, look every minute whether it charges, so the
+        battery can take the room when the car pauses (e.g. Tibber Grid Rewards) and give it
+        back when the car starts again."""
+        if not self.controlling or self.control is None or self._car_planned_now() < 0.05:
+            return
+        filling = self._command is not None and self._command.reason == FILL_REASON
+        if filling != (self._fill_while_car_pauses(Command(), probe=True).reason == FILL_REASON):
+            await self._async_control()
+            if self.data is not None:
+                self.data["control"] = self._control_summary()
+                self.async_update_listeners()
+
+    def _fill_while_car_pauses(self, cmd: Command, probe: bool = False) -> Command:
+        """The plan gave the car this hour but the charger stands still (another app paused it, or
+        chose other hours): charge the battery in the room under the fuse, as much as the plan
+        wanted to buy later at the same price or dearer. Only when the battery is awake."""
+        if (cmd.priority != LOAD_FIRST or self.manual not in (None, "charge")
+                or self.guard is None or self.guard.room_kw is None or not self._opt(CONF_CAR_ENERGY_ENTITY)):
+            return cmd
+        filling = self._command is not None and self._command.reason == FILL_REASON
+        if self._car_planned_now() < 0.05 or self._car_charging_kw() > 0:
+            return cmd
+        if not filling and self._battery_asleep():
+            return cmd
+        soc = self._float_state(self._opt(CONF_SOC_ENTITY)) if self._opt(CONF_SOC_ENTITY) else None
+        if soc is None:
+            return cmd
+        now = dt_util.now()
+        rows = [(t, r) for r in self.state.get("plan") or [] if (t := _parse_time(r.get("start"))) is not None]
+        cur = next((r for t, r in rows if t <= now < t + timedelta(hours=1)), None)
+        if cur is None:
+            return cmd
+        price = float(cur.get("price", 0) or 0)
+        later = sum(float(r.get("grid_charge", 0) or 0) for t, r in rows
+                    if t > now and float(r.get("grid_charge", 0) or 0) >= MIN_GRID_KWH
+                    and float(r.get("price", 0) or 0) >= price - 1e-6)
+        bp = self.params
+        stop = min(100 * bp.max_soc, soc + 100 * later / max(1.0, bp.capacity_kwh))
+        # The battery's own current is already taken out of the room while it charges
+        kw = min(self.guard.room_kw - FILL_MARGIN_KW, bp.max_charge_kw, self.charge_full_kw)
+        if later < MIN_GRID_KWH or stop < soc + 1 or kw < (0.3 if filling else FILL_MIN_KW):
+            return cmd
+        if probe:
+            return Command(reason=FILL_REASON)
+        start = now.replace(minute=now.minute - now.minute % 15, second=0, microsecond=0)
+        end = now.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+        return Command(
+            BATTERY_FIRST, start.strftime("%H:%M"), "23:59" if end.date() != start.date() else end.strftime("%H:%M"),
+            charge_pct=int(max(1, min(100, math.ceil(100 * kw / max(0.1, self.charge_full_kw))))),
+            stop_pct=int(math.ceil(stop)), charge_kw=round(kw, 2), reason=FILL_REASON,
+        )
 
     @callback
     def _on_car_energy(self, event) -> None:
@@ -293,6 +353,8 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._car_samples = samples
         if self._car_charging_kw() <= 0:
             return
+        if self._command is not None and self._command.reason == FILL_REASON:
+            self.hass.async_create_task(self._check_fill())   # the car is back: give it the room
         planned = self._car_planned_now()
         last = getattr(self, "_car_replan", None)
         if planned < 0.05 and (last is None or (now - last).total_seconds() > CAR_REPLAN_S):
@@ -467,6 +529,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return
         cmd = self._manual(cmd)
         cmd = self._wake_after_hold(cmd)
+        cmd = self._fill_while_car_pauses(cmd)
         self._command = cmd
         if cmd.priority == BATTERY_FIRST:
             cmd = replace(cmd, charge_pct=self._charge_pct(cmd))  # self._command keeps the plan's rate
