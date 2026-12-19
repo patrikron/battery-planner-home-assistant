@@ -261,6 +261,24 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             kwh = max(0.0, float(self.state["soc"]) - lo)
         self.state["stock"] = {"kwh": kwh, "value": value}
 
+    def _sync_virtual(self) -> None:
+        """In control mode the virtual battery follows the real one.
+
+        The plan already starts from the real state of charge; the booking, the estimated
+        saving and the card's "virtuellt" kept a battery of their own that drifted away (it
+        did not know about stops, sleep or a car pausing). The stored energy keeps its average
+        price, so the booking does not jump when the level is corrected.
+        """
+        if not self.controlling or (real := self.real_soc_kwh()) is None:
+            return
+        bp = self.params
+        real = min(max(real, bp.lo), bp.hi)
+        self.state["soc"] = real
+        stock = self.state["stock"]
+        kwh = max(0.0, real - bp.lo)
+        avg = stock["value"] / stock["kwh"] if stock["kwh"] > 1e-9 else 0.0
+        stock["kwh"], stock["value"] = kwh, avg * kwh
+
     async def _save(self) -> None:
         await self._store.async_save(self.state)
 
@@ -1139,6 +1157,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "overskott_24h": round(sum(surplus[:24]), 1),
         }
 
+        self._sync_virtual()
         soc_now = soc_virtual = float(self.state["soc"])  # the booking follows the virtual battery
         if self.controlling and (real := self.real_soc_kwh()) is not None:
             soc_now = real  # control mode plans from the real battery

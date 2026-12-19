@@ -17,7 +17,7 @@
  * type: custom:battery-planner-health-card     solprognosens källa och batteriets slitage
  * entity: sensor.batteriplanerare_plan   (valfri, standard)
  */
-const CARD_VERSION = "0.18.1";
+const CARD_VERSION = "0.18.2";
 
 const C = {
   bg: "var(--ha-card-background, var(--card-background-color, #14161b))",
@@ -336,7 +336,7 @@ class BatteryPlannerCard extends HTMLElement {
     const subSoc = ctrl
       ? (st.attributes.riktig_laddniva_senast
         ? `<div class="fc" title="Batteriet sover och rapporterar ingen laddnivå. Planen räknar med den senast kända, eftersom den inte ändras i viloläget.">sover · senast känd kl. ${new Date(st.attributes.riktig_laddniva_senast).toLocaleTimeString("sv-SE", { hour: "2-digit", minute: "2-digit" })}</div>` : "")
-        + (soc !== null ? `<div class="fc" title="Planerarens virtuella batteri, som bokföringen följer">virtuellt ${Math.round(soc)} %</div>` : "")
+
       : (realSoc !== undefined && realSoc !== null ? `<div class="fc" title="Laddnivån i det riktiga batteriet. Planen räknar på det virtuella i skuggläget.">riktigt ${Math.round(realSoc)} %${realSaving !== undefined && realSaving !== null ? ` · sparat ${fmtKr(realSaving)}` : ""}</div>` : "");
     const heat = st.attributes.uppvarmning || {};
     const car = st.attributes.elbil || {};
