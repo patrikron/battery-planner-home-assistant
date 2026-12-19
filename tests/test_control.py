@@ -536,3 +536,21 @@ async def test_charges_the_battery_while_the_car_pauses(hass):
     hass.states.async_set("sensor.car_e", "100.4")
     await hass.async_block_till_done()
     assert coord._fill_while_car_pauses(Command()).priority == LOAD_FIRST
+
+
+async def test_keeps_the_last_state_of_charge_while_the_battery_sleeps(hass):
+    """In deep sleep the state of charge is unknown, but it does not change: keep the last one."""
+    entry, _svc = await _setup(hass, CONTROL_GRID_CHARGE)
+    hass.config_entries.async_update_entry(entry, options={**entry.data, "soc_entity": "sensor.soc"})
+    await hass.async_block_till_done()
+    coord = hass.data[DOMAIN][entry.entry_id]
+    hass.states.async_set("sensor.soc", "81")
+    assert coord.real_soc_pct() == 81 and coord.real_soc_since() is None
+    hass.states.async_set("sensor.soc", "unknown")
+    assert coord.real_soc_pct() == 81
+    assert coord.real_soc_since() is not None
+    assert abs(coord.real_soc_kwh() - 0.81 * 30) < 1e-9
+    await coord.async_refresh()
+    assert coord.data["real_soc_pct"] == 81
+    coord.state["last_soc"]["t"] = (dt_util.now() - timedelta(hours=25)).isoformat()
+    assert coord.real_soc_pct() is None       # too old to trust
