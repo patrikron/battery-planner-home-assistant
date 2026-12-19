@@ -59,3 +59,5 @@ def test_small_use_gain_keeps_the_battery_that_day():
     assert sum(h.to_load for h in gated.hours[:24]) == 0            # day 1 gains too little: kept
     assert sum(h.to_load for h in gated.hours[24:]) > 3             # day 2 pays: used
     assert [d["dag"] for d in gated.use_skipped] == ["0"] and gated.use_skipped[0]["vinst"] < 3
+    alt = gated.use_alt["0"]                                        # the plan had day 1 been used
+    assert len(alt) == n and sum(h.to_load for h in alt[:24]) > 0.5

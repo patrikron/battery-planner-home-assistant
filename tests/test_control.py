@@ -359,6 +359,11 @@ async def test_save_cheap_holds_kept_energy_in_every_mode(hass):
     assert coord._save_hold(Command()).hold_stop_pct is None      # the plan uses the energy now
     coord.state["plan"] = [row(0, "idle", 18), row(1, "discharge", 15)]
     assert coord._save_hold(Command()).hold_stop_pct is None      # one hour: not worth sleeping
+    # A grid charge too small to write, right before a real one: held, not used and bought back
+    hass.states.async_set("sensor.soc", "81")
+    small = {**row(0, "charge", 25), "grid_charge": 0.26}
+    coord.state["plan"] = [small, {**row(1, "charge", 30), "grid_charge": 4.9}]
+    assert coord._save_hold(Command(reason="ingen nätladdning")).hold_stop_pct == 80
 
 
 async def test_charge_cheap_button_fills_the_battery(hass):
