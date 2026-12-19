@@ -809,15 +809,22 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 rows.append((t, r))
 
         def holds(r) -> bool:
-            # Battery above the reserve, standing still, while the house buys power
-            return (r.get("action") == "idle" and float(r.get("soc_end", 0)) > bp.lo + 0.2
-                    and float(r.get("load", 0)) > 0.05)
+            # Battery above the reserve, standing still, while the house buys power. A grid
+            # charge too small to write (under MIN_GRID_KWH) stands still too: in Load first the
+            # battery would cover the house instead.
+            still = r.get("action") == "idle" or (
+                r.get("action") == "charge" and float(r.get("grid_charge", 0) or 0) < MIN_GRID_KWH
+                and float(r.get("to_load", 0) or 0) + float(r.get("to_grid", 0) or 0) <= 0.05)
+            return still and float(r.get("soc_end", 0)) > bp.lo + 0.2 and float(r.get("load", 0)) > 0.05
 
         n = 0
         for _t, r in rows:
             if not holds(r):
                 break
             n += 1
+        # Right before a grid charge the battery is held however short the block is: using it
+        # now only to buy the energy back an hour later loses the round trip
+        before_charge = n < len(rows) and float(rows[n][1].get("grid_charge", 0) or 0) >= MIN_GRID_KWH
         if n == 0:
             self.state.pop("save_hold", None)
             return cmd
@@ -825,7 +832,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         held = self.state.get("save_hold")
         if held and held.get("key") == key:
             pct = held["pct"]
-        elif n < SLEEP_HOLD_MIN_H:
+        elif n < SLEEP_HOLD_MIN_H and not before_charge:
             self.state.pop("save_hold", None)
             return cmd
         else:
