@@ -78,6 +78,7 @@ class PlanResult:
     grid_gain: float | None = None  # kr the plan's grid charging gains over charging only from the sun
     grid_skipped: bool = False      # grid charging was left out because it gained less than bp.min_grid_gain
     use_skipped: list = field(default_factory=list)   # days the battery is kept: using it gained too little
+    use_alt: dict = field(default_factory=dict)        # day -> the plan's hours had the battery been used that day
 
     @property
     def saving(self) -> float:
@@ -289,7 +290,7 @@ def _with_min_gain(price, sell, load, surplus, grid_room, soc0, bp, terminal_val
         gain = total(sun) - total(plan)
         if gain < bp.min_grid_gain:
             room, plan = [0.0] * len(price), sun
-    skipped_use = []
+    skipped_use, alt = [], {}
     if days is not None:
         for d in dict.fromkeys(days):
             hrs = [k for k, dk in enumerate(days) if dk == d]
@@ -301,11 +302,13 @@ def _with_min_gain(price, sell, load, surplus, grid_room, soc0, bp, terminal_val
             keep = run(room, trial)
             use_gain = total(keep) - total(plan)
             if use_gain < bp.min_grid_gain:
+                alt[str(d)] = plan.hours
                 plan, nd = keep, trial
                 skipped_use.append({"dag": str(d), "vinst": round(use_gain, 2)})
     plan.grid_gain = gain
     plan.grid_skipped = gain is not None and gain < bp.min_grid_gain
     plan.use_skipped = skipped_use
+    plan.use_alt = alt
     return plan
 
 

@@ -618,6 +618,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         out = {"idag": {**rounded(parts[0]), "bokfort_kr": round(booked_today, 2)},
                "imorgon": rounded(parts[1]) if getattr(self, "_saving_tomorrow", None) is not None else None,
+               "imorgon_om_anvant": getattr(self, "_saving_alt", None),
                "egenforbrukning_w": round(bp.idle_kw * 1000), "slitage_kr_kwh": bp.wear_cost,
                "verkningsgrad_pct": round(100 * bp.eff_charge * bp.eff_discharge)}
         return out
@@ -1251,6 +1252,21 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 price[:k], sell[:k], load[:k], surplus[:k], room[:k], bp,
                 parts=self._saving_parts, part_of=lambda i: 1 if i >= n else None,
             ) - self._saving_rest_today
+        # A day the battery is kept because using it gained too little ("Minsta vinst"): what
+        # using it would have looked like, for the card's details box
+        self._saving_alt = None
+        alt = result.use_alt.get(str(tomorrow)) if whole else None
+        if alt is not None and len(alt) == len(result.hours):
+            k = n + m
+            alt_parts = [{}]
+            expected_saving(
+                alt[:k], soc_virtual, stock["kwh"], stock["value"],
+                price[:k], sell[:k], load[:k], surplus[:k], room[:k], bp,
+                parts=alt_parts, part_of=lambda i: 0 if i >= n else None,
+            )
+            gain = next((d["vinst"] for d in result.use_skipped if d["dag"] == str(tomorrow)), None)
+            self._saving_alt = {**{key: round(v, 2) for key, v in alt_parts[0].items()},
+                                "vinst_mot_att_spara": gain, "grans": bp.min_grid_gain}
         # Snapshot of the day's forecast, taken at the first plan after midnight
         today = now_h.date().isoformat()
         day = self.state["days"].setdefault(today, {})
