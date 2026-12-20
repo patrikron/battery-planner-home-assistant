@@ -2,7 +2,7 @@
 
 DOMAIN = "battery_planner"
 NAME = "Batteriplanerare"
-VERSION = "0.18.4"
+VERSION = "0.19.0"
 
 CONF_PRICE_ENTITY = "price_entity"
 CONF_SELL_ENTITY = "sell_entity"
@@ -55,6 +55,12 @@ CONF_BATT_POWER_ENTITY = "battery_power_entity"
 CONF_SLEEP_HOLD = "sleep_hold"
 CONF_MIN_GRID_GAIN = "min_grid_gain_kr"
 CONF_SAVE_CHEAP = "save_cheap"
+CONF_FUSE_GUARD = "fuse_guard"                       # who limits the charge rate for the fuse
+CONF_BALANCER_LIMIT_ENTITY = "balancer_limit_entity"  # Fasbalanserare's "Tilldelad" sensor for the battery
+GUARD_OWN = "eget"              # this planner's PhaseGuard (needs three phase sensors)
+GUARD_BALANCER = "fasbalanserare"   # the phase balancer's allocation for the battery
+GUARD_OFF = "av"                # no fuse protection of the charge rate
+GUARD_MODES = [GUARD_OWN, GUARD_BALANCER, GUARD_OFF]
 
 MODE_SHADOW = "shadow"          # plans and simulates, controls nothing
 MODES = [MODE_SHADOW]
@@ -90,6 +96,7 @@ DEFAULTS = {
     CONF_SLEEP_HOLD: False,
     CONF_MIN_GRID_GAIN: 0.0,
     CONF_SAVE_CHEAP: False,
+    CONF_FUSE_GUARD: GUARD_OWN,
 }
 
 HISTORY_DAYS = 29
@@ -104,6 +111,7 @@ GUARD_RECOVER_S = 180    # and have room this long before it goes up again
 GUARD_STEP_PCT = 10      # charge limit steps
 PHASE_STALE_S = 90       # phase sensors silent this long count as stopped
 PHASE_CHECK_S = 30       # how often to check for that
+BALANCER_STALE_S = 60    # the balancer's allocation silent this long: fall back to the own guard
 STALE_IMBALANCE = 1.3    # least heaviest/average phase assumed when estimating from total grid power
 WAKE_VOLTAGE_V = 50.0    # battery voltage under this = disconnected in standby (APX: 23 V asleep, 74 V awake)
 WAKE_STALE_S = 180       # or its power has not reported for this long

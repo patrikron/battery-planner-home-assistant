@@ -36,6 +36,7 @@ from .const import (
     FILL_CHECK_S, FILL_MARGIN_KW, FILL_MIN_KW,
     CONF_CONTROL_MODE, CONF_CONTROL_SLOT, CONF_INVERTER_PREFIX, CONF_CHARGE_FULL_KW, CONF_BATT_POWER_ENTITY,
     CONF_SLEEP_HOLD, CONF_SAVE_CHEAP,
+    CONF_FUSE_GUARD, CONF_BALANCER_LIMIT_ENTITY, GUARD_BALANCER, GUARD_OFF, GUARD_OWN, BALANCER_STALE_S,
 )
 from .control import (
     BATTERY_FIRST, CONTROL_MODES, CONTROL_OFF, GRID_FIRST, LOAD_FIRST, MIN_GRID_KWH, SLEEP_HOLD_MIN_H, Command, InverterControl, plan_command,
@@ -106,6 +107,9 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._unsub_back = None
         self._imbalance: dict[int, float] = {}
         self._guard_pushed: datetime | None = None
+        self._pushed_pct: int | None = None      # charge rate last written for the fuse
+        self._unsub_limit = None
+        self._limit_source: str | None = None
         self.guard: PhaseGuard | None = None
         self.control: InverterControl | None = None
         self._command: Command | None = None
@@ -293,6 +297,8 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._unsub_stale:
             self._unsub_stale()
             self._unsub_stale = None
+        while getattr(self, "_unsub_limit", None):
+            self._unsub_limit.pop()()
         if getattr(self, "_unsub_car", None):
             self._unsub_car()
             self._unsub_car = None
@@ -437,11 +443,110 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     # ---------- fuse protection ----------
     @callback
     def async_start_phase_guard(self) -> None:
-        """Follow the phase currents. Shadow mode only computes the limit, it writes nothing."""
+        """Follow the phase currents, and the phase balancer's allocation when it limits the
+        charge rate. Shadow mode only computes the limit, it writes nothing."""
+        eid = self._opt(CONF_BALANCER_LIMIT_ENTITY)
+        if self.fuse_guard == GUARD_BALANCER and eid and not self._unsub_limit:
+            self._unsub_limit = [
+                async_track_state_change_event(self.hass, [eid], self._on_limit_change),
+                async_track_time_interval(self.hass, self._on_limit_change, timedelta(seconds=PHASE_CHECK_S)),
+            ]
         if self.guard is None or self._unsub_phase:
             return
         self._unsub_phase = async_track_state_change_event(self.hass, self._phase_ids, self._on_phase_change)
         self._unsub_stale = async_track_time_interval(self.hass, self._check_phase_stale, timedelta(seconds=PHASE_CHECK_S))
+
+    # ---------- whose fuse protection ----------
+    @property
+    def fuse_guard(self) -> str:
+        """eget (this planner's PhaseGuard), fasbalanserare (the phase balancer's allocation for
+        the battery) or av. Fasbalanserare without its sensor counts as eget."""
+        mode = self._opt(CONF_FUSE_GUARD) or GUARD_OWN
+        if mode == GUARD_BALANCER and not self._opt(CONF_BALANCER_LIMIT_ENTITY):
+            return GUARD_OWN
+        return mode if mode in (GUARD_OWN, GUARD_BALANCER, GUARD_OFF) else GUARD_OWN
+
+    def _balancer_limit_kw(self) -> float | None:
+        """The phase balancer's allocation for the battery in kW, or None when it is missing,
+        not a number or has not reported for BALANCER_STALE_S (the balancer writes it every 5 s
+        and makes it unavailable in its failsafe)."""
+        eid = self._opt(CONF_BALANCER_LIMIT_ENTITY)
+        st = self.hass.states.get(eid) if eid else None
+        if st is None or st.state in ("unknown", "unavailable", ""):
+            return None
+        try:
+            kw = float(st.state)
+        except (TypeError, ValueError):
+            return None
+        if (st.attributes.get("unit_of_measurement") or "").strip() == "W":
+            kw /= 1000
+        seen = getattr(st, "last_reported", None) or st.last_updated
+        if (dt_util.utcnow() - seen).total_seconds() > BALANCER_STALE_S:
+            return None
+        return max(0.0, kw)
+
+    def charge_limit(self) -> tuple[str, float | None]:
+        """Who limits the charge power for the fuse right now, and to how many kW (None = no
+        limit). When the phase balancer stops answering, the own guard takes over if there is one."""
+        mode = self.fuse_guard
+        if mode == GUARD_OFF:
+            return "av", None
+        if mode == GUARD_BALANCER:
+            kw = self._balancer_limit_kw()
+            if kw is not None:
+                return "fasbalanserare", kw
+            if self.guard is not None:
+                return "eget_reserv", self.guard.limit_kw
+            return "ingen", None
+        if self.guard is not None:
+            return "eget", self.guard.limit_kw
+        return "av", None
+
+    @callback
+    def _push_rate(self) -> None:
+        """Write the charge rate again when the fuse limit moves it (control mode, Battery first)."""
+        cmd = self._command
+        if not (self.controlling and self.control is not None and cmd is not None and cmd.priority == BATTERY_FIRST):
+            return
+        pct = self._charge_pct(cmd)
+        if pct != self._pushed_pct:
+            self._pushed_pct = pct
+            self.hass.async_create_task(self.control.async_set_rate(pct))
+
+    @callback
+    def _on_limit_change(self, event=None) -> None:
+        """The balancer's allocation changed (an event), or the periodic check (a time)."""
+        self._push_rate()
+        src = self.charge_limit()[0]
+        moved = src != self._limit_source
+        if moved and self._limit_source is not None:
+            _LOGGER.info("Säkringsskyddet för laddningen: %s", src)
+        self._limit_source = src
+        if self.data is not None:
+            self.data["guard"] = self._guard_summary()
+            if moved or not isinstance(event, datetime):
+                self.async_update_listeners()
+
+    def charge_request(self) -> dict[str, Any]:
+        """What the battery asks the phase balancer for: the planned charge power while the
+        control mode charges from the grid (Battery first) and the battery is under its stop
+        level, else 0. The balancer reads it as a request sensor (klass, min_kw, giltig_till)."""
+        cmd = self._command
+        kw = 0.0
+        if self.controlling and cmd is not None and cmd.priority == BATTERY_FIRST and cmd.charge_kw > 0.05:
+            soc = self.real_soc_pct()
+            if soc is None or cmd.stop_pct is None or soc < cmd.stop_pct:
+                kw = cmd.charge_kw
+        end = dt_util.now().replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+        return {
+            "kw": round(kw, 2),
+            "klass": "planerad",
+            "min_kw": 0.0,
+            "giltig_till": end.isoformat(),
+            "skal": cmd.reason if kw and cmd is not None else "",
+            # the balancer shows the battery as controlled: this planner follows its allocation
+            "foljer_tilldelning": self.controlling and self.fuse_guard == GUARD_BALANCER,
+        }
 
     def _phase_currents(self, now: datetime | None = None) -> list[float] | None:
         """The phase currents, or None when a sensor is missing, not a number or (with ``now``)
@@ -514,8 +619,8 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         batt_w = self._float_state(self._opt(CONF_BATT_POWER_ENTITY)) if self._opt(CONF_BATT_POWER_ENTITY) else None
         batt_kw = max(0.0, (batt_w or 0.0) / 1000) * batt_scale
         changed = self.guard.update(now, currents, self._planned_grid_kw(now), batt_kw)
-        if changed and self.controlling and self._command is not None and self._command.priority == BATTERY_FIRST:
-            self.hass.async_create_task(self.control.async_set_rate(self._charge_pct(self._command)))
+        if self.fuse_guard != GUARD_OFF:
+            self._push_rate()
         info = self.guard.info()
         days = self.state.setdefault("guard_days", {})
         days[now.date().isoformat()] = info["idag"]
@@ -530,22 +635,36 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.async_update_listeners()
 
     def _guard_summary(self) -> dict[str, Any]:
-        if self.guard is None:
+        src, kw = self.charge_limit()
+        if self.guard is None and self.fuse_guard != GUARD_BALANCER:
             return {}
-        info = self.guard.info()
-        days = self.state.get("guard_days", {})
-        info["dagar"] = {k: days[k] for k in sorted(days)[-14:]}
-        info["obalans"] = {str(h): f for h, f in sorted(self._imbalance.items())}
+        if self.guard is not None:
+            info = self.guard.info()
+            days = self.state.get("guard_days", {})
+            info["dagar"] = {k: days[k] for k in sorted(days)[-14:]}
+            info["obalans"] = {str(h): f for h, f in sorted(self._imbalance.items())}
+            info["matning"] = self._phase_source
+            planned = self.guard.planned_kw
+        else:
+            planned = self._planned_grid_kw(dt_util.now())
+            info = {"planerad_laddning_kw": round(planned, 2)}
+        cmd = self._command
+        if self.controlling and cmd is not None and cmd.priority == BATTERY_FIRST:
+            planned = cmd.charge_kw   # what the control mode charges now (also while the car pauses)
         info["lage"] = "styr" if self.controlling else "skugga"
-        info["matning"] = self._phase_source
+        # Who limits the charge rate (eget, fasbalanserare, eget_reserv, av, ingen) and to what
+        info["skydd"] = src
+        info["skydd_grans_kw"] = None if kw is None else round(kw, 2)
+        info["begransar"] = kw is not None and planned > 0.05 and kw + 1e-6 < planned
         return info
 
     # ---------- control mode ----------
     def _charge_pct(self, cmd: Command) -> int:
         """The plan's charge rate, lowered by the fuse guard when it limits."""
         pct = int(cmd.charge_pct or 0)
-        if self.guard is not None:
-            kw = min(cmd.charge_kw, self.guard.limit_kw)
+        limit = self.charge_limit()[1]
+        if limit is not None:
+            kw = min(cmd.charge_kw, limit)
             pct = min(pct, max(1, int(100 * kw / max(0.1, self.charge_full_kw))))
         return pct
 
@@ -578,6 +697,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._command = cmd
         if cmd.priority == BATTERY_FIRST:
             cmd = replace(cmd, charge_pct=self._charge_pct(cmd))  # self._command keeps the plan's rate
+            self._pushed_pct = cmd.charge_pct
         await self.control.async_apply(cmd)
 
     # ---------- "Stoppa batteriet" / "Använd batteriet" ----------

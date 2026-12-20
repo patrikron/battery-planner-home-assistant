@@ -26,7 +26,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         SavingSensor(c, "saving_month", "Besparing denna månad"),
         SavingSensor(c, "saving_total", "Besparing totalt", total=True),
         ForecastErrorSensor(c), CarPlanSensor(c), SolarForecastSensor(c), CyclesSensor(c), SpareSensor(c),
-        FuseRoomSensor(c), ChargeLimitSensor(c), InverterModeSensor(c),
+        FuseRoomSensor(c), ChargeLimitSensor(c), InverterModeSensor(c), ChargeRequestSensor(c),
     ])
 
 
@@ -273,7 +273,32 @@ class ChargeLimitSensor(_Base):
     @property
     def extra_state_attributes(self):
         g = self.data.get("guard") or {}
-        return {k: g.get(k) for k in ("laddgrans_kw", "planerad_laddning_kw", "begransar", "idag", "dagar", "andringar", "lage")}
+        return {k: g.get(k) for k in ("laddgrans_kw", "planerad_laddning_kw", "begransar", "idag", "dagar", "andringar", "lage",
+                                      "skydd", "skydd_grans_kw")}
+
+
+class ChargeRequestSensor(_Base):
+    """The battery's request to a phase balancer (Fasbalanserare): grid charge power it wants now.
+
+    Set it as the battery's request sensor in the balancer. State = kW, attributes klass,
+    min_kw, giltig_till and skal as the balancer reads them."""
+
+    _attr_device_class = SensorDeviceClass.POWER
+    _attr_native_unit_of_measurement = UnitOfPower.KILO_WATT
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_icon = "mdi:battery-arrow-up"
+
+    def __init__(self, c):
+        super().__init__(c, "charge_request", "Laddbegäran")
+
+    @property
+    def native_value(self):
+        return self.coordinator.charge_request()["kw"]
+
+    @property
+    def extra_state_attributes(self):
+        r = self.coordinator.charge_request()
+        return {k: v for k, v in r.items() if k != "kw"}
 
 
 class InverterModeSensor(_Base):

@@ -64,7 +64,7 @@ class FuseLimiting(_Entity, BinarySensorEntity):
 
     @property
     def available(self) -> bool:
-        return super().available and self.coordinator.guard is not None
+        return super().available and bool(self.data.get("guard"))
 
     @property
     def is_on(self):

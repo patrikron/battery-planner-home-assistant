@@ -17,7 +17,7 @@
  * type: custom:battery-planner-health-card     solprognosens källa och batteriets slitage
  * entity: sensor.batteriplanerare_plan   (valfri, standard)
  */
-const CARD_VERSION = "0.18.4";
+const CARD_VERSION = "0.19.0";
 
 const C = {
   bg: "var(--ha-card-background, var(--card-background-color, #14161b))",
@@ -1123,8 +1123,18 @@ class BatteryPlannerInsightsCard extends HTMLElement {
         </div>` : ""}`;
   }
 
+  _fuseSource(g) {
+    const kw = g.skydd_grans_kw != null ? `${String(g.skydd_grans_kw).replace(".", ",")} kW` : "";
+    if (g.skydd === "fasbalanserare") return `<div class="sub">Fasbalanseraren sätter laddgränsen: <b>${kw}</b>${g.begransar ? " · begränsar" : ""}</div>`;
+    if (g.skydd === "eget_reserv") return `<div class="sub warn">Fasbalanseraren svarar inte. Det egna skyddet sätter laddgränsen tills den är tillbaka.</div>`;
+    if (g.skydd === "ingen") return `<div class="sub warn">Fasbalanseraren svarar inte och det finns inget eget skydd. Laddningen begränsas inte.</div>`;
+    if (g.skydd === "av") return `<div class="sub">Säkringsskyddet är avstängt. Laddtakten begränsas inte för säkringen.</div>`;
+    return "";
+  }
+
   _fuse(g) {
-    if (!g || !g.faser_a || !g.faser_a.length) return "";
+    if (!g) return "";
+    if (!g.faser_a || !g.faser_a.length) return this._fuseSource(g);
     const top = Math.max((g.mal_a || 15) + 3, ...g.faser_a);
     const bars = g.faser_a
       .map((a, i) => {
@@ -1141,11 +1151,11 @@ class BatteryPlannerInsightsCard extends HTMLElement {
       : g.matning === "ingen"
         ? `<div class="sub warn">Ingen mätning: fasmätningen och växelriktaren har stannat, så laddningen trappas ner.</div>`
         : "";
-    return `${src}<div class="sub">Ström per fas${lage} · streck = ${g.mal_a} A</div>
+    return `${this._fuseSource(g)}${src}<div class="sub">Ström per fas${lage} · streck = ${g.mal_a} A</div>
       <div class="scen">${bars}</div>
       <div class="foot" style="margin-top:8px">
         <span>Utrymme nu <b>${g.utrymme_kw ?? "–"} kW</b></span>
-        <span>Laddgräns <b>${g.laddgrans_pct} %</b>${g.begransar ? " · begränsar" : ""}</span>
+        ${g.skydd === "eget" || g.skydd === "eget_reserv" || !g.skydd ? `<span>Laddgräns <b>${g.laddgrans_pct} %</b>${g.begransar ? " · begränsar" : ""}</span>` : `<span>Eget skydd hade satt <b>${g.laddgrans_pct} %</b></span>`}
         <span>Idag <b>${d.sankningar || 0} sänkningar</b>, ${Math.round(d.begransad_min || 0)} min, ${(d.forlorad_kwh || 0).toFixed(1)} kWh</span>
         ${hist.length > 1 ? `<span>${hist.length} dagar <b>${sum("sankningar")} sänkningar</b>, ${sum("forlorad_kwh").toFixed(1)} kWh</span>` : ""}
       </div>`;
