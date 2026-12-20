@@ -20,7 +20,7 @@ from .const import (
     CONF_SPARE_HEAT_KW, CONF_SPARE_BUFFER,
     CONF_PHASE_ENTITIES, CONF_PHASE_MARGIN, CONF_SOC_ENTITY, CONF_BATT_IN_ENTITY, CONF_BATT_OUT_ENTITY,
     CONF_CONTROL_MODE, CONF_CONTROL_SLOT, CONF_INVERTER_PREFIX, CONF_CHARGE_FULL_KW, CONF_BATT_POWER_ENTITY,
-    CONF_SLEEP_HOLD,
+    CONF_SLEEP_HOLD, CONF_FUSE_GUARD, CONF_BALANCER_LIMIT_ENTITY, GUARD_BALANCER, GUARD_OFF, GUARD_OWN,
 )
 from .control import CONTROL_FULL, CONTROL_GRID_CHARGE, CONTROL_OFF
 
@@ -28,6 +28,13 @@ CONTROL_LABELS = [
     selector.SelectOptionDict(value=CONTROL_OFF, label="Av (skuggläge, skriver ingenting)"),
     selector.SelectOptionDict(value=CONTROL_GRID_CHARGE, label="Styr bara nätladdningen"),
     selector.SelectOptionDict(value=CONTROL_FULL, label="Styr hela dygnet (ladda, spara, sälja)"),
+]
+
+
+GUARD_LABELS = [
+    selector.SelectOptionDict(value=GUARD_OWN, label="Eget (strömsensorerna per fas)"),
+    selector.SelectOptionDict(value=GUARD_BALANCER, label="Fasbalanseraren (dess tilldelning för batteriet)"),
+    selector.SelectOptionDict(value=GUARD_OFF, label="Av"),
 ]
 
 
@@ -61,6 +68,9 @@ def _schema(d: dict[str, Any]) -> vol.Schema:
         vol.Optional(CONF_PHASE_ENTITIES, default=d.get(CONF_PHASE_ENTITIES, [])): selector.EntitySelector(
             selector.EntitySelectorConfig(domain="sensor", multiple=True)),
         vol.Required(CONF_PHASE_MARGIN, default=g(CONF_PHASE_MARGIN)): _num(0, 5, 0.5, "A"),
+        vol.Required(CONF_FUSE_GUARD, default=g(CONF_FUSE_GUARD)): selector.SelectSelector(
+            selector.SelectSelectorConfig(options=GUARD_LABELS, mode=selector.SelectSelectorMode.LIST)),
+        vol.Optional(CONF_BALANCER_LIMIT_ENTITY, default=d.get(CONF_BALANCER_LIMIT_ENTITY, vol.UNDEFINED)): sensor,
         vol.Required(CONF_WEAR_COST, default=g(CONF_WEAR_COST)): _num(0, 1, 0.01, "kr/kWh"),
         vol.Required(CONF_MIN_GRID_GAIN, default=g(CONF_MIN_GRID_GAIN)): _num(0, 100, 0.5, "kr"),
         vol.Required(CONF_SAVE_CHEAP, default=g(CONF_SAVE_CHEAP)): selector.BooleanSelector(),
@@ -105,6 +115,8 @@ def _validate(data: dict[str, Any]) -> dict[str, str]:
     """Phase current sensors are optional, but then all three are needed."""
     if len(data.get(CONF_PHASE_ENTITIES) or []) not in (0, 3):
         return {CONF_PHASE_ENTITIES: "three_phases"}
+    if data.get(CONF_FUSE_GUARD) == GUARD_BALANCER and not data.get(CONF_BALANCER_LIMIT_ENTITY):
+        return {CONF_BALANCER_LIMIT_ENTITY: "balancer_entity"}
     return {}
 
 

@@ -120,6 +120,16 @@ Kortet `custom:battery-planner-fuse-card` visar strömmen per fas och dagens sä
 
 - **Om fasmätningen stannar** (en Tibber Pulse som tappar anslutningen) i mer än 90 sekunder räknar skyddet i stället på växelriktarens totala näteffekt, delad på tre faser och gånger hur ojämnt faserna brukar vara belastade (minst 1,3). Finns inte heller den, antas faserna vara fulla och laddningen trappas ner. Säkringskortet visar när reservmätningen används.
 
+### Med fasbalanseraren
+
+Kör du också [Fasbalanseraren](https://github.com/patrikron/phase-balancer-home-assistant) ska bara en av dem begränsa laddningen, annars kan de motarbeta varandra. Välj då **Säkringsskydd för laddtakten: Fasbalanseraren** och ange balanserarens sensor "Tilldelad" för batteriet. Ange i sin tur `sensor.batteriplanerare_laddbegaran` som batteriets begäran-sensor i fasbalanseraren. Då gäller:
+
+- Fasbalanseraren delar ut strömmen mellan batteriet och de andra lasterna efter klass och prioritet, och planeraren skriver laddtakten efter batteriets tilldelning.
+- Laddbegäran är den planerade laddeffekten medan styrläget laddar från nätet (0 i skuggläget och när batteriet nått stoppnivån).
+- Svarar fasbalanseraren inte (failsafe, eller ingen uppdatering på 60 sekunder) tar planerarens eget skydd över om strömsensorerna per fas är ifyllda. Annars begränsas laddningen inte.
+
+Vill du köra planeraren utan något säkringsskydd väljer du **Av**.
+
 ## Varmvatten och elbil (valfritt)
 
 I stället för att gissa när varmvattenberedaren och bilen går planerar planeraren in dem:

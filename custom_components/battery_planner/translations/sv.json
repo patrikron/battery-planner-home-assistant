@@ -49,6 +49,8 @@
           "lifetime_mwh": "Garanterad genomströmning totalt (valfritt)",
           "phase_current_entities": "Strömsensorer per fas (alla tre, valfritt)",
           "phase_margin_a": "Marginal under säkringen per fas",
+          "fuse_guard": "Säkringsskydd för laddtakten",
+          "balancer_limit_entity": "Fasbalanserarens sensor \"Tilldelad\" för batteriet (kW)",
           "control_mode": "Styrläge (skriver till växelriktaren)",
           "inverter_prefix": "Växelriktarens entitetsprefix (utan domän)",
           "control_slot": "Tidsslot som planeraren äger (1–4)",
@@ -59,7 +61,8 @@
       }
     },
     "error": {
-      "three_phases": "Välj alla tre faserna eller ingen."
+      "three_phases": "Välj alla tre faserna eller ingen.",
+      "balancer_entity": "Välj fasbalanserarens sensor för batteriet."
     }
   },
   "options": {
@@ -111,6 +114,8 @@
           "lifetime_mwh": "Garanterad genomströmning totalt (valfritt)",
           "phase_current_entities": "Strömsensorer per fas (alla tre, valfritt)",
           "phase_margin_a": "Marginal under säkringen per fas",
+          "fuse_guard": "Säkringsskydd för laddtakten",
+          "balancer_limit_entity": "Fasbalanserarens sensor \"Tilldelad\" för batteriet (kW)",
           "control_mode": "Styrläge (skriver till växelriktaren)",
           "inverter_prefix": "Växelriktarens entitetsprefix (utan domän)",
           "control_slot": "Tidsslot som planeraren äger (1–4)",
@@ -121,7 +126,8 @@
       }
     },
     "error": {
-      "three_phases": "Välj alla tre faserna eller ingen."
+      "three_phases": "Välj alla tre faserna eller ingen.",
+      "balancer_entity": "Välj fasbalanserarens sensor för batteriet."
     }
   }
 }
