@@ -292,19 +292,31 @@ def _with_min_gain(price, sell, load, surplus, grid_room, soc0, bp, terminal_val
             room, plan = [0.0] * len(price), sun
     skipped_use, alt = [], {}
     if days is not None:
-        for d in dict.fromkeys(days):
-            hrs = [k for k, dk in enumerate(days) if dk == d]
-            if sum(plan.hours[k].to_load + plan.hours[k].to_grid for k in hrs) <= 0.05:
-                continue
-            trial = list(nd)
-            for k in hrs:
-                trial[k] = True
-            keep = run(room, trial)
-            use_gain = total(keep) - total(plan)
-            if use_gain < bp.min_grid_gain:
-                alt[str(d)] = plan.hours
-                plan, nd = keep, trial
-                skipped_use.append({"dag": str(d), "vinst": round(use_gain, 2)})
+        # Keeping one day can move the use to another day, also to one already checked (energy
+        # that is no longer needed tomorrow is used tonight), so the days are checked again
+        # until none changes.
+        order = list(dict.fromkeys(days))
+        changed = True
+        while changed:
+            changed = False
+            for d in order:
+                if str(d) in alt:
+                    continue
+                hrs = [k for k, dk in enumerate(days) if dk == d]
+                if sum(plan.hours[k].to_load + plan.hours[k].to_grid for k in hrs) <= 0.05:
+                    continue
+                trial = list(nd)
+                for k in hrs:
+                    trial[k] = True
+                keep = run(room, trial)
+                use_gain = total(keep) - total(plan)
+                if use_gain < bp.min_grid_gain:
+                    alt[str(d)] = plan.hours
+                    plan, nd = keep, trial
+                    skipped_use.append({"dag": str(d), "vinst": round(use_gain, 2)})
+                    changed = True
+        keys = [str(d) for d in order]
+        skipped_use.sort(key=lambda s: keys.index(s["dag"]))
     plan.grid_gain = gain
     plan.grid_skipped = gain is not None and gain < bp.min_grid_gain
     plan.use_skipped = skipped_use
