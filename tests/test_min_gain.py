@@ -61,3 +61,19 @@ def test_small_use_gain_keeps_the_battery_that_day():
     assert [d["dag"] for d in gated.use_skipped] == ["0"] and gated.use_skipped[0]["vinst"] < 3
     alt = gated.use_alt["0"]                                        # the plan had day 1 been used
     assert len(alt) == n and sum(h.to_load for h in alt[:24]) > 0.5
+
+
+def test_keeping_a_later_day_rechecks_the_days_before():
+    # The energy left is wanted most on day 2. Keeping day 2 frees it for day 1's last hour,
+    # which also gains too little, so day 1 must be checked again and kept too.
+    price = [2.0] * 23 + [2.5] + [2.0] * 16 + [2.7] * 4 + [2.0] * 4
+    n = len(price)
+    sell, load, surplus, room = [0.3] * n, [1.5] * n, [0.0] * n, [0.0] * n
+    days = [0] * 24 + [1] * 24
+    bp = _bp(min_grid_gain=3, hold_sleeps=True)
+    soc0 = bp.lo + 6.5
+    plain = optimize(price, sell, load, surplus, room, soc0, _bp(hold_sleeps=True), 2.0)
+    assert sum(h.to_load for h in plain.hours[:24]) < 0.05 < sum(h.to_load for h in plain.hours[24:])
+    gated = optimize(price, sell, load, surplus, room, soc0, bp, 2.0, days=days)
+    assert sum(h.to_load + h.to_grid for h in gated.hours) < 0.05   # neither day gains 3 kr
+    assert [d["dag"] for d in gated.use_skipped] == ["0", "1"]
