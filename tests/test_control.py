@@ -571,3 +571,117 @@ async def test_virtual_battery_follows_the_real_one_in_control_mode(hass):
     await coord.async_refresh()
     assert coord.state["soc"] == 15.0
     assert coord.state["stock"]["kwh"] == 12.0 and abs(coord.state["stock"]["value"] - 24.0) < 1e-9
+
+
+async def _reward_setup(hass):
+    """Control mode with a full battery, prices that fall, and a car on the charger."""
+    entry, svc = await _setup(hass, CONTROL_GRID_CHARGE)
+    now_h = dt_util.now().replace(minute=0, second=0, microsecond=0)
+    hist = {now_h - timedelta(hours=i): {"imp": 1.0, "exp": 0.0, "heat": 0.0, "out": None, "fire": None}
+            for i in range(1, 24 * 28)}
+    hass.states.async_set("sensor.soc", "60")
+    hass.states.async_set("sensor.car_e", "100.0")
+    hass.states.async_set("binary_sensor.reward", "off")
+    hass.states.async_set(f"sensor.{P}_battery_voltage", "74.6")
+    hass.states.async_set(f"number.{P}_grid_first_discharge_rate", "100")
+    hass.config_entries.async_update_entry(entry, options={
+        **entry.data, "soc_entity": "sensor.soc", "car_energy_entity": "sensor.car_e",
+        "grid_reward_entity": "binary_sensor.reward"})
+    await hass.async_block_till_done()
+    coord = hass.data[DOMAIN][entry.entry_id]
+
+    async def history():
+        return hist
+    coord._history = history
+    await coord.async_refresh()
+    for s in svc.values():
+        s.clear()
+    return coord, svc
+
+
+async def test_battery_rests_while_a_grid_reward_charges_the_car(hass):
+    coord, svc = await _reward_setup(hass)
+    rate = f"number.{P}_grid_first_discharge_rate"
+
+    # The session alone is not enough: it may have paused the car (shortage), then the battery is used
+    hass.states.async_set("binary_sensor.reward", "on")
+    await hass.async_block_till_done()
+    assert not coord._resting and rate not in _calls(svc)
+
+    hass.states.async_set("sensor.car_e", "100.3")
+    await hass.async_block_till_done()
+    assert coord._resting and _calls(svc)[rate] == 0
+    assert coord._command.reason == "vilar medan Grid Rewards laddar bilen"
+    assert coord.state["control"]["paused"]
+    hass.states.async_set(rate, "0")
+
+    # The plan keeps the battery this hour, and that is not mistaken for "Spara billig el"
+    await coord.async_refresh()
+    first = coord.state["plan"][0]
+    assert first["reward_rest"] and first["to_load"] == 0 and first["soc_end"] == 18.0
+    assert len(coord.state["plan"]) == len({r["start"] for r in coord.state["plan"]})
+    assert any(r["to_load"] > 0.05 for r in coord.state["plan"][1:])
+    assert coord._command.priority == LOAD_FIRST and coord._command.discharge_pct == 0
+
+    # The session ends: the rate goes back at once, without a wake-up (its power is silent because we stopped it)
+    for s in svc.values():
+        s.clear()
+    old = dt_util.utcnow() - timedelta(minutes=10)
+    hass.states.async_set(f"sensor.{P}_battery_power", "0", timestamp=old.timestamp())
+    hass.states.async_set("binary_sensor.reward", "off")
+    await hass.async_block_till_done()
+    assert not coord._resting and _calls(svc)[rate] == 100
+    assert not coord._battery_asleep()
+
+
+async def test_grid_reward_goes_before_use_but_not_stop_or_grid_charge(hass):
+    coord, svc = await _reward_setup(hass)
+    hass.states.async_set("binary_sensor.reward", "on")
+    hass.states.async_set("sensor.car_e", "100.3")
+    await hass.async_block_till_done()
+    assert coord._resting
+
+    await coord.async_set_manual("use")
+    assert coord._command.discharge_pct == 0 and coord.manual == "use"
+    assert coord.state["plan"][0]["reward_rest"]
+    assert coord._rest(Command(BATTERY_FIRST, charge_pct=30)) is None          # a planned grid charge goes on
+    held = coord._rest(Command(hold_stop_pct=59, reason="sparar"))
+    assert held.hold_stop_pct == 59 and held.discharge_pct == 0                # still above the stop level
+    assert coord._rest(Command(hold_stop_pct=60)).discharge_pct is None        # already down at it
+    assert coord._rest(Command(GRID_FIRST, discharge_pct=50)).priority == LOAD_FIRST   # no selling
+
+    hass.states.async_set("binary_sensor.reward", "off")
+    await hass.async_block_till_done()
+    assert coord.manual == "use" and coord._command.discharge_pct == 100       # the button continues
+
+    hass.states.async_set("binary_sensor.reward", "on")
+    await hass.async_block_till_done()
+    await coord.async_set_manual("stop")
+    assert coord._command.hold_stop_pct == 59 and "för hand" in coord._command.reason
+
+
+async def test_battery_is_used_again_when_the_car_stops_during_the_session(hass):
+    coord, _svc = await _reward_setup(hass)
+    hass.states.async_set("binary_sensor.reward", "on")
+    hass.states.async_set("sensor.car_e", "100.3")
+    await hass.async_block_till_done()
+    now = dt_util.utcnow()
+    # A meter that reports every second: silent for two minutes means the car stopped
+    coord._car_samples = [(now - timedelta(seconds=240 - k), 100 + k * 0.002) for k in range(120)]
+    assert coord._car_charging_kw() > 0 and not coord._reward_charging()
+    await coord._check_fill()
+    assert not coord._resting
+    # A slow meter (every 2 min) is given longer
+    coord._car_samples = [(now - timedelta(seconds=120 * k), 100 - k * 0.2) for k in (3, 2, 1)]
+    assert coord._reward_charging()
+
+
+async def test_grid_reward_writes_nothing_in_shadow_mode(hass):
+    entry, svc = await _setup(hass, "av")
+    coord = hass.data[DOMAIN][entry.entry_id]
+    hass.config_entries.async_update_entry(entry, options={**entry.data, "grid_reward_entity": "binary_sensor.reward"})
+    await hass.async_block_till_done()
+    coord = hass.data[DOMAIN][entry.entry_id]
+    hass.states.async_set("binary_sensor.reward", "on")
+    await hass.async_block_till_done()
+    assert not coord._resting and not _calls(svc)

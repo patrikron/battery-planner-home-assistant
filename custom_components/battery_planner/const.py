@@ -2,7 +2,7 @@
 
 DOMAIN = "battery_planner"
 NAME = "Batteriplanerare"
-VERSION = "0.20.2"
+VERSION = "0.21.0"
 
 CONF_PRICE_ENTITY = "price_entity"
 CONF_SELL_ENTITY = "sell_entity"
@@ -37,6 +37,7 @@ CONF_CAR_PLUG_ENTITY = "car_plug_entity"
 CONF_CAR_CAPACITY = "car_capacity_kwh"
 CONF_CAR_POWER = "car_power_kw"
 CONF_CAR_READY_BY = "car_ready_by"
+CONF_GRID_REWARD_ENTITY = "grid_reward_entity"  # on while a grid service (e.g. Tibber Grid Rewards) runs the car
 CONF_PV_ENTITY = "pv_energy_entity"
 CONF_USE_SOLAR_FORECAST = "use_solar_forecast"
 CONF_MAX_SOC = "max_soc_pct"
@@ -121,6 +122,7 @@ WAKE_MAX_S = 120         # "Använd batteriet" wakes it with Battery first for a
 SOC_KEEP_H = 24          # the last known real state of charge is used this long while the battery sleeps (unknown)
 CAR_WINDOW_S = 600       # the car charges when its meter rose CAR_MIN_KWH within this window
 CAR_MIN_KWH = 0.1
+CAR_SILENT_S = 90        # during a grid service: the car stopped when its meter is silent this long (or 3 x its usual interval)
 FILL_MIN_KW = 1.0        # charge the battery while the car pauses only with at least this much room
 FILL_MARGIN_KW = 0.5
 FILL_CHECK_S = 60

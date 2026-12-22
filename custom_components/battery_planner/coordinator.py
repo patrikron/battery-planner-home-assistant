@@ -32,7 +32,8 @@ from .const import (
     HIGH_SOC, HOLD_COST, CONF_SPARE_HEAT_KW, CONF_SPARE_BUFFER, SPARE_OFF_HOURS,
     CONF_SOC_ENTITY, CONF_BATT_IN_ENTITY, CONF_BATT_OUT_ENTITY,
     CONF_PHASE_ENTITIES, CONF_PHASE_MARGIN, GUARD_HOLD_S, GUARD_RECOVER_S, GUARD_STEP_PCT, PHASE_CHECK_S, PHASE_STALE_S, STALE_IMBALANCE,
-    WAKE_CHECK_S, WAKE_MAX_S, SOC_KEEP_H, WAKE_STALE_S, WAKE_VOLTAGE_V, CAR_MIN_KWH, CAR_REPLAN_S, CAR_WINDOW_S,
+    WAKE_CHECK_S, WAKE_MAX_S, SOC_KEEP_H, WAKE_STALE_S, WAKE_VOLTAGE_V, CAR_MIN_KWH, CAR_REPLAN_S, CAR_SILENT_S, CAR_WINDOW_S,
+    CONF_GRID_REWARD_ENTITY,
     FILL_CHECK_S, FILL_MARGIN_KW, FILL_MIN_KW,
     CONF_CONTROL_MODE, CONF_CONTROL_SLOT, CONF_INVERTER_PREFIX, CONF_CHARGE_FULL_KW, CONF_BATT_POWER_ENTITY,
     CONF_SLEEP_HOLD, CONF_SAVE_CHEAP, CONF_REAL_WEAR,
@@ -54,6 +55,7 @@ from .phase_guard import PhaseGuard, imbalance_factors, kw_to_phase_a, phase_a_t
 
 _LOGGER = logging.getLogger(__name__)
 FILL_REASON = "laddar medan bilen pausar"
+REWARD_REASON = "vilar medan Grid Rewards laddar bilen"
 
 
 def _hour(t: datetime) -> datetime:
@@ -114,6 +116,9 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.guard: PhaseGuard | None = None
         self.control: InverterControl | None = None
         self._command: Command | None = None
+        self._unsub_reward = None
+        self._resting = False                    # the battery rests for a grid service session
+        self._rest_ended: datetime | None = None
         if len(self._phase_ids) == 3:
             self.guard = PhaseGuard(float(self._opt(CONF_FUSE_A)), self._phase_margin, float(self._opt(CONF_MAX_CHARGE)),
                                     GUARD_STEP_PCT, GUARD_HOLD_S, GUARD_RECOVER_S)
@@ -303,6 +308,9 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if getattr(self, "_unsub_car", None):
             self._unsub_car()
             self._unsub_car = None
+        if self._unsub_reward:
+            self._unsub_reward()
+            self._unsub_reward = None
         if getattr(self, "_unsub_fill", None):
             self._unsub_fill()
             self._unsub_fill = None
@@ -343,6 +351,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """While the plan gives the car this hour, look every minute whether it charges, so the
         battery can take the room when the car pauses (e.g. Tibber Grid Rewards) and give it
         back when the car starts again."""
+        await self._check_reward()
         if not self.controlling or self.control is None or self._car_planned_now() < 0.05:
             return
         filling = self._command is not None and self._command.reason == FILL_REASON
@@ -351,6 +360,62 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if self.data is not None:
                 self.data["control"] = self._control_summary()
                 self.async_update_listeners()
+
+    # ---------- resting while a grid service charges the car ----------
+    @callback
+    def async_start_watching_reward(self) -> None:
+        ent = self._opt(CONF_GRID_REWARD_ENTITY)
+        if ent and not self._unsub_reward:
+            self._unsub_reward = async_track_state_change_event(self.hass, [ent], self._on_reward)
+
+    async def _on_reward(self, _event) -> None:
+        await self._check_reward()
+
+    def _reward_charging(self) -> bool:
+        """A grid service (e.g. Tibber Grid Rewards) charges the car now, so the battery should
+        rest. The service is also active while it pauses the car (shortage in the grid); then
+        the battery is used as planned. Without a charger meter the entity alone decides."""
+        ent = self._opt(CONF_GRID_REWARD_ENTITY)
+        st = self.hass.states.get(ent) if ent and self.controlling and self.control is not None else None
+        if st is None or st.state != "on":
+            return False
+        if not self._opt(CONF_CAR_ENERGY_ENTITY):
+            return True
+        if self._car_charging_kw() <= 0:
+            return False
+        # _car_charging_kw() remembers 10 min; a session can turn from charging to pausing, so
+        # look at how long the meter has been silent compared with how often it reports
+        samples = self._car_samples
+        t0, t1 = samples[0][0], samples[-1][0]
+        usual = (t1 - t0).total_seconds() / (len(samples) - 1)
+        return (dt_util.utcnow() - t1).total_seconds() <= max(CAR_SILENT_S, 3 * usual)
+
+    async def _check_reward(self) -> None:
+        """Start or end the rest at once, then plan again from the energy that is left."""
+        if self._reward_charging() == self._resting:
+            return
+        await self._async_control()
+        await self._save()   # the 0 % must be remembered if Home Assistant restarts now
+        if self.data is not None:
+            self.data["control"] = self._control_summary()
+            self.async_update_listeners()
+        await self.async_request_refresh()
+
+    def _rest(self, cmd: Command) -> Command | None:
+        """The command that keeps the battery still during the session, None when ``cmd`` (the
+        plan's) already does or the stop button is on. Discharge rate 0 % in Load first stops the
+        battery at once and lets go at once, unlike the stop level, which can put it to sleep.
+        Goes before "Använd batteriet", which continues after the session."""
+        if not self._resting or self.manual == "stop" or cmd.priority == BATTERY_FIRST:
+            return None
+        if cmd.hold_stop_pct is not None:
+            self.state["control"]["held"] = True   # so the battery is woken when the hold ends
+            soc = self.real_soc_pct()
+            # Already held; the rate is only needed until the battery is down at the stop level
+            return replace(cmd, discharge_pct=0) if soc is not None and soc > cmd.hold_stop_pct else cmd
+        if cmd.priority == GRID_FIRST and cmd.discharge_pct == 0:
+            return cmd
+        return Command(discharge_pct=0, reason=REWARD_REASON)
 
     def _fill_while_car_pauses(self, cmd: Command, probe: bool = False) -> Command:
         """The plan gave the car this hour but the charger stands still (another app paused it, or
@@ -403,6 +468,8 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         samples = [s for s in getattr(self, "_car_samples", []) if (now - s[0]).total_seconds() <= CAR_WINDOW_S]
         samples.append((now, kwh))
         self._car_samples = samples
+        if self._reward_charging() != self._resting:
+            self.hass.async_create_task(self._check_reward())
         if self._car_charging_kw() <= 0:
             return
         if self._command is not None and self._command.reason == FILL_REASON:
@@ -692,9 +759,15 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if self.control.store.get("owned"):
                 await self.control.async_release()
             return
-        cmd = self._manual(cmd)
-        cmd = self._wake_after_hold(cmd)
-        cmd = self._fill_while_car_pauses(cmd)
+        was_resting, self._resting = self._resting, self._reward_charging()
+        if was_resting and not self._resting:
+            self._rest_ended = dt_util.utcnow()
+        if (rest := self._rest(cmd)) is not None:
+            cmd = rest
+        else:
+            cmd = self._manual(cmd)
+            cmd = self._wake_after_hold(cmd)
+            cmd = self._fill_while_car_pauses(cmd)
         self._command = cmd
         if cmd.priority == BATTERY_FIRST:
             cmd = replace(cmd, charge_pct=self._charge_pct(cmd))  # self._command keeps the plan's rate
@@ -759,6 +832,8 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if st.state in ("unknown", "unavailable"):
             return True
         seen = getattr(st, "last_reported", None) or st.last_updated
+        if self._rest_ended is not None:
+            seen = max(seen, self._rest_ended)   # it stood still because we stopped it; give it time to start
         return (dt_util.utcnow() - seen).total_seconds() > WAKE_STALE_S
 
     def _wake_command(self) -> Command | None:
@@ -930,6 +1005,8 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 rows.append((t, r))
 
         def holds(r) -> bool:
+            if r.get("reward_rest"):
+                return False   # stands still only for the grid service session, not to save energy
             # Battery above the reserve, standing still, while the house buys power. A grid
             # charge too small to write (under MIN_GRID_KWH) stands still too: in Load first the
             # battery would cover the house instead.
@@ -1355,6 +1432,19 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             result = await self.hass.async_add_executor_job(
                 partial(optimize, price, sell, load, surplus, room, soc_now, bp, tv, days=days, run_days=run_days)
             )
+        resting = (self._reward_charging() and self.manual != "stop" and bool(result.hours)
+                   and result.hours[0].to_load + result.hours[0].to_grid > 0.05)
+        if resting:
+            # The battery rests this hour; plan the rest of the horizon with what it keeps
+            first = manual_hour(soc_now, price[0], sell[0], load[0], surplus[0], bp, False)
+            rest = await self.hass.async_add_executor_job(
+                partial(optimize, price[1:], sell[1:], load[1:], surplus[1:], room[1:], first.soc_end, bp, tv,
+                        days=days[1:] if days else None, run_days=run_days)
+            )
+            for k, hp in enumerate(rest.hours, start=1):
+                hp.index = k
+            result = replace(rest, hours=[first, *rest.hours], total_cost=first.cost + rest.total_cost,
+                             total_cost_without=first.cost_without + rest.total_cost_without)
         if days and not by_hand:
             self._note_use_day(now_h.date(), result, bp)
         self.state["plan"] = [
@@ -1372,6 +1462,8 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         ]
         if self.sell_now_active and self.state["plan"]:
             self.state["plan"][0]["sell_now"] = True
+        if resting:
+            self.state["plan"][0]["reward_rest"] = True
         self.state["plan_time"] = dt_util.now().isoformat()
         await self._async_control()
         self._spare_info = self._spare(result.hours, horizon, bp)

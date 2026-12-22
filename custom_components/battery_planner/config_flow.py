@@ -20,7 +20,7 @@ from .const import (
     CONF_SPARE_HEAT_KW, CONF_SPARE_BUFFER,
     CONF_PHASE_ENTITIES, CONF_PHASE_MARGIN, CONF_SOC_ENTITY, CONF_BATT_IN_ENTITY, CONF_BATT_OUT_ENTITY,
     CONF_CONTROL_MODE, CONF_CONTROL_SLOT, CONF_INVERTER_PREFIX, CONF_CHARGE_FULL_KW, CONF_BATT_POWER_ENTITY,
-    CONF_SLEEP_HOLD, CONF_FUSE_GUARD, CONF_BALANCER_LIMIT_ENTITY, GUARD_BALANCER, GUARD_OFF, GUARD_OWN,
+    CONF_GRID_REWARD_ENTITY, CONF_SLEEP_HOLD, CONF_FUSE_GUARD, CONF_BALANCER_LIMIT_ENTITY, GUARD_BALANCER, GUARD_OFF, GUARD_OWN,
 )
 from .control import CONTROL_FULL, CONTROL_GRID_CHARGE, CONTROL_OFF
 
@@ -96,6 +96,8 @@ def _schema(d: dict[str, Any]) -> vol.Schema:
         vol.Optional(CONF_CAR_PLUG_ENTITY, default=d.get(CONF_CAR_PLUG_ENTITY, vol.UNDEFINED)): selector.EntitySelector(
             selector.EntitySelectorConfig(domain="binary_sensor")),
         vol.Optional(CONF_CAR_ENERGY_ENTITY, default=d.get(CONF_CAR_ENERGY_ENTITY, vol.UNDEFINED)): sensor,
+        vol.Optional(CONF_GRID_REWARD_ENTITY, default=d.get(CONF_GRID_REWARD_ENTITY, vol.UNDEFINED)): selector.EntitySelector(
+            selector.EntitySelectorConfig(domain=["binary_sensor", "input_boolean"])),
         vol.Required(CONF_CAR_CAPACITY, default=g(CONF_CAR_CAPACITY)): _num(10, 200, 0.1, "kWh"),
         vol.Required(CONF_CAR_POWER, default=g(CONF_CAR_POWER)): _num(1, 22, 0.1, "kW"),
         vol.Required(CONF_CAR_READY_BY, default=g(CONF_CAR_READY_BY)): selector.TimeSelector(),
