@@ -17,7 +17,7 @@
  * type: custom:battery-planner-health-card     solprognosens källa och batteriets slitage
  * entity: sensor.batteriplanerare_plan   (valfri, standard)
  */
-const CARD_VERSION = "0.20.2";
+const CARD_VERSION = "0.21.0";
 
 const C = {
   bg: "var(--ha-card-background, var(--card-background-color, #14161b))",
@@ -570,7 +570,7 @@ class BatteryPlannerCard extends HTMLElement {
       <div class="why">${n.reason || ""}${writes ? lastTxt : ""}</div></div>
     </div>
     ${s.fel ? `<div class="inv err"><ha-icon icon="mdi:alert-circle-outline"></ha-icon><div>Kunde inte skriva till växelriktaren: ${s.fel}</div></div>` : ""}
-    ${n.priority === "Load first" && n.hold_stop_pct == null && this._liveRate(s) === 0 && s.for_hand !== "stop" ? `<div class="inv warn"><ha-icon icon="mdi:alert-outline"></ha-icon><div>Urladdningstakten är 0 %. Då täcker batteriet inte huset i Load first heller.</div></div>` : ""}
+    ${n.priority === "Load first" && n.hold_stop_pct == null && n.discharge_pct !== 0 && this._liveRate(s) === 0 && s.for_hand !== "stop" ? `<div class="inv warn"><ha-icon icon="mdi:alert-outline"></ha-icon><div>Urladdningstakten är 0 %. Då täcker batteriet inte huset i Load first heller.</div></div>` : ""}
     ${writes && others.length ? `<div class="inv warn"><ha-icon icon="mdi:alert-outline"></ha-icon><div>Slot ${others.join(", ")} är också på. Nätladdning och stoppnivåer gäller för alla slottar.</div></div>` : ""}`;
   }
 
