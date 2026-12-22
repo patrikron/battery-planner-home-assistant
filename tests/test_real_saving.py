@@ -161,26 +161,64 @@ async def test_the_evening_is_finished_when_little_is_left(hass, freezer):
     c.async_shutdown_listeners()
 
 
-async def test_wear_is_taken_off_what_the_battery_delivers(hass):
-    c = _coord(hass, wear_cost=0.15)
-    await _load(c, {"real_stock": {"kwh": 5.0, "value": 5.0}, "real_wear": True})
+def _kr(c, day):
+    return c._real_saving(c.state["days"][day])
+
+
+async def test_wear_can_be_left_out_and_own_consumption_only_counts_without_sun(hass):
     t = dt_util.now()
-    c._book_real_hour(t, _row(0.0, b_out=2.0), 3.0, 1.0, c.params)
-    c.async_shutdown_listeners()
-    assert abs(c.state["days"][t.date().isoformat()]["real"] - 3.7) < 1e-6   # 6 kr - 2 kr stored - 0.3 kr wear
+    day = t.date().isoformat()
+    for wear, expect in ((True, 5.7 - 0.6), (False, 6.0 - 0.6)):
+        c = _coord(hass, wear_cost=0.15, idle_consumption_w=200, real_saving_wear=wear)
+        await _load(c, {})
+        assert c._real_saving({}) is None                                   # no real battery that day
+        c.state["days"][day] = {"real": 6.0}
+        dark, sun, asleep = ({"awake": a, "sun": s} for a, s in ((True, False), (True, True), (False, False)))
+        c._book_real_costs(t, {**dark, "b_out": 2.0}, 3.0, c.params)        # 0.3 kr wear, 0.6 kr own consumption
+        c._book_real_costs(t, sun, 3.0, c.params)
+        c._book_real_costs(t, asleep, 3.0, c.params)
+        c.async_shutdown_listeners()
+        assert abs(_kr(c, day) - expect) < 1e-6
 
 
-async def test_upgrade_takes_off_wear_once_from_either_version(hass, freezer):
+async def test_upgrade_books_the_costs_once_from_either_version(hass, freezer):
     freezer.move_to(dt_util.start_of_local_day() + timedelta(hours=12, minutes=1))
     t = dt_util.now().replace(minute=0, second=0, microsecond=0) - timedelta(hours=1)
     day = t.date().isoformat()
     hour = {"start": t.isoformat(), "price": 3.0, "sell": 1.0, "grid_charge": 0.0, "solar_charge": 0.0, "to_load": 0.0,
             "to_grid": 0.0, "soc_end": 1.0, "saving": 0.0}
-    for extra in ({}, {"real_stock": {"kwh": 0.0, "value": 0.0}}):      # 0.19.1 and 0.20.0
-        c = _coord(hass, wear_cost=0.15)
+    for extra in ({}, {"real_stock": {"kwh": 0.0, "value": 0.0}}):          # 0.19.1 and 0.20.0
+        c = _coord(hass, wear_cost=0.15, idle_consumption_w=200)
         await _load(c, {"last_hour": t.isoformat(), "stock": {"kwh": 0.0, "value": 0.0}, "hours": [dict(hour)],
                         "days": {day: {"real": 6.0}}, **extra})
         for _ in range(2):
-            c._book_finished_hours({t: _row(0.0, b_out=2.0)}, {}, {}, c.params)
+            c._book_finished_hours({t: {**_row(0.0, b_out=2.0), "awake": True, "sun": False}}, {}, {}, c.params)
         c.async_shutdown_listeners()
-        assert abs(c.state["days"][day]["real"] - 5.7) < 1e-6
+        assert abs(_kr(c, day) - 5.1) < 1e-6
+
+
+async def test_history_tells_awake_and_sun(hass):
+    from homeassistant.components.recorder.models import StatisticData, StatisticMetaData
+    from homeassistant.components.recorder.statistics import async_import_statistics
+    from pytest_homeassistant_custom_component.components.recorder.common import async_wait_recording_done
+
+    start = dt_util.utcnow().replace(minute=0, second=0, microsecond=0) - timedelta(hours=6)
+    hours = [start + timedelta(hours=i) for i in range(4)]
+    for eid in ("sensor.imp", "sensor.exp", "sensor.bin", "sensor.bout"):
+        async_import_statistics(hass, StatisticMetaData(
+            has_mean=False, has_sum=True, name=None, source="recorder", statistic_id=eid,
+            unit_of_measurement="kWh", mean_type=0, unit_class="energy"),
+            [StatisticData(start=t, state=float(i), sum=float(i) if eid == "sensor.imp" else 0.0) for i, t in enumerate(hours)])
+    for eid, unit, cls, means in (("sensor.inv_battery_voltage", "V", "voltage", (74.0, 73.0, 23.0, None)),
+                                  ("sensor.inv_pv_power", "W", "power", (0.0, 60.0, 0.0, 0.0))):
+        async_import_statistics(hass, StatisticMetaData(
+            has_mean=True, has_sum=False, name=None, source="recorder", statistic_id=eid,
+            unit_of_measurement=unit, mean_type=1, unit_class=cls),
+            [StatisticData(start=t, mean=m, min=m, max=m) for t, m in zip(hours, means) if m is not None])
+    await async_wait_recording_done(hass)
+    c = _coord(hass, grid_import_entity="sensor.imp", grid_export_entity="sensor.exp", battery_energy_in_entity="sensor.bin",
+               battery_energy_out_entity="sensor.bout", inverter_prefix="inv")
+    hist = await c._history()
+    c.async_shutdown_listeners()
+    got = [(hist[dt_util.as_local(t)]["awake"], hist[dt_util.as_local(t)]["sun"]) for t in hours]
+    assert got == [(True, False), (True, True), (False, False), (False, False)]   # deep sleep reports nothing

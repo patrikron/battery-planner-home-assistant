@@ -35,7 +35,7 @@ from .const import (
     WAKE_CHECK_S, WAKE_MAX_S, SOC_KEEP_H, WAKE_STALE_S, WAKE_VOLTAGE_V, CAR_MIN_KWH, CAR_REPLAN_S, CAR_WINDOW_S,
     FILL_CHECK_S, FILL_MARGIN_KW, FILL_MIN_KW,
     CONF_CONTROL_MODE, CONF_CONTROL_SLOT, CONF_INVERTER_PREFIX, CONF_CHARGE_FULL_KW, CONF_BATT_POWER_ENTITY,
-    CONF_SLEEP_HOLD, CONF_SAVE_CHEAP,
+    CONF_SLEEP_HOLD, CONF_SAVE_CHEAP, CONF_REAL_WEAR,
     CONF_FUSE_GUARD, CONF_BALANCER_LIMIT_ENTITY, GUARD_BALANCER, GUARD_OFF, GUARD_OWN, BALANCER_STALE_S,
 )
 from .control import (
@@ -48,7 +48,7 @@ from .forecast import (
 )
 from .optimizer import (
     BatteryParams, HourPlan, PlanResult, apply_hour, default_terminal_value, expected_saving, saved_value, hour_idle, manual_hour, optimize, sell_hour, spare_energy,
-    real_stock_step, stock_step, without_battery,
+    idle_cost, real_stock_step, stock_step, without_battery,
 )
 from .phase_guard import PhaseGuard, imbalance_factors, kw_to_phase_a, phase_a_to_kw, room_kwh
 
@@ -60,6 +60,7 @@ def _hour(t: datetime) -> datetime:
     return dt_util.as_local(t).replace(minute=0, second=0, microsecond=0)
 
 
+SUN_W = 5.0          # mean solar power that counts as an hour with solar production
 HOURS_KEEP = 24 * 8  # hours of booked history shown in the card
 
 
@@ -1017,6 +1018,11 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         b_in_e, b_out_e = self._opt(CONF_BATT_IN_ENTITY), self._opt(CONF_BATT_OUT_ENTITY)
         phases = self._phase_ids if len(self._phase_ids) == 3 else []
         ids = {imp, exp, *heating, *phases} | {e for e in (outdoor, fire, vvb_e, car_e, pv_e, b_in_e, b_out_e) if e}
+        # Tells when a real battery's inverter was awake, and when the sun kept it awake anyway
+        prefix = str(self._opt(CONF_INVERTER_PREFIX) or "") if b_in_e or b_out_e else ""
+        volt_e = f"sensor.{prefix}_battery_voltage" if prefix else None
+        pv_w_e = f"sensor.{prefix}_pv_power" if prefix else None
+        ids |= {e for e in (volt_e, pv_w_e) if e}
         start = dt_util.utcnow() - timedelta(days=HISTORY_DAYS)
         stats = await get_instance(self.hass).async_add_executor_job(
             statistics_during_period, self.hass, start, None, ids, "hour", None, {"change", "mean"}
@@ -1040,6 +1046,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         rv, rc = rows(vvb_e, "change"), rows(car_e, "change")
         rp = rows(pv_e, "change")
         rbi, rbo = rows(b_in_e, "change"), rows(b_out_e, "change")
+        rvolt, rpw = rows(volt_e, "mean"), rows(pv_w_e, "mean")
         if phases:
             self._imbalance = imbalance_factors([{t: abs(v) for t, v in rows(p, "mean").items()} for p in phases])
         out = {}
@@ -1053,7 +1060,9 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             out[t] = {"imp": v, "exp": e, "heat": min(h, v + e + 20),
                       "out": ro.get(t), "fire": rf.get(t), "vvb": rv.get(t, 0.0), "car": rc.get(t, 0.0),
                       "pv": pv, "imp_raw": raw_imp, "exp_raw": raw_exp,
-                      "b_in": rbi.get(t, 0.0), "b_out": rbo.get(t, 0.0)}
+                      "b_in": rbi.get(t, 0.0), "b_out": rbo.get(t, 0.0),
+                      "awake": rbi.get(t, 0.0) + rbo.get(t, 0.0) > 0 or rvolt.get(t, 0.0) >= WAKE_VOLTAGE_V,
+                      "sun": (pv or 0.0) > 0 or rpw.get(t, 0.0) > SUN_W}
         return out
 
     async def _outdoor_forecast(self, horizon: list[datetime], fallback: float | None) -> list[float]:
@@ -1451,8 +1460,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Book what the real battery saved in an hour: the meter against the house without it.
 
         The energy in the battery is counted at what it cost, like the virtual battery's, so a
-        day pays for the energy it uses and not for the energy it stores. Wear is taken off per
-        kWh delivered, as in the plan and the virtual battery's booking.
+        day pays for the energy it uses and not for the energy it stores.
         """
         load, surplus = row["imp"], row["exp"]
         raw_imp, raw_exp = row.get("imp_raw", load), row.get("exp_raw", surplus)
@@ -1466,8 +1474,49 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         stock["kwh"], stock["value"], d_value = real_stock_step(
             stock["kwh"], stock["value"], b_in, b_out, gave - cash, bp)
         d = self.state["days"].setdefault(t.date().isoformat(), {})
-        d["real"] = round(d.get("real", 0.0) + (0.0 if cash_booked else cash) + d_value
-                          - b_out * bp.wear_cost, 3)
+        d["real"] = round(d.get("real", 0.0) + (0.0 if cash_booked else cash) + d_value, 3)
+
+    def _book_real_costs(self, t: datetime, row: dict, price: float, bp: BatteryParams) -> None:
+        """Book wear and the inverter's own consumption for the real battery, beside the saving.
+
+        They are kept apart so that wear can be switched on and off for all days. The own
+        consumption only counts in hours without sun: the sun keeps the inverter awake anyway.
+        """
+        wear = max(0.0, row.get("b_out", 0.0)) * bp.wear_cost
+        idle = idle_cost(price, bp) if row.get("awake") and not row.get("sun") else 0.0
+        if wear == 0 and idle == 0:
+            return
+        d = self.state["days"].setdefault(t.date().isoformat(), {})
+        d.setdefault("real", 0.0)
+        d["real_wear"] = round(d.get("real_wear", 0.0) + wear, 3)
+        d["real_idle"] = round(d.get("real_idle", 0.0) + idle, 3)
+
+    def _migrate_real_costs(self, hist, bp: BatteryParams) -> None:
+        """Book wear and own consumption for the stored hours when upgrading from <= 0.20.0."""
+        if self.state.get("real_costs"):
+            return
+        self.state["real_costs"] = True
+        for t, h in self._stored_hours(hist):
+            self._book_real_costs(t, hist[t], float(h["price"]), bp)
+
+    def _stored_hours(self, hist):
+        """The hours in the history that the booked hours span, each with its booked row.
+
+        An hour from 23 was never booked before 0.20.0: it gets the row of the hour before.
+        """
+        rows = {_parse_time(h["start"]): h for h in self.state["hours"]}
+        near = None
+        for t in sorted(t for t in hist if rows and min(rows) <= t <= max(rows)):
+            near = rows.get(t) or near
+            if near is not None:
+                yield t, near
+
+    def _real_saving(self, day: dict) -> float | None:
+        """A day's saving with the real battery, after its own consumption and (if chosen) wear."""
+        if "real" not in day:
+            return None
+        wear = day.get("real_wear", 0.0) if self._opt(CONF_REAL_WEAR) else 0.0
+        return round(day["real"] - day.get("real_idle", 0.0) - wear, 3)
 
     def _migrate_real_stock(self, hist, bp: BatteryParams) -> bool:
         """Value the energy in the real battery when upgrading from <= 0.19.1.
@@ -1476,28 +1525,12 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         change in what the stored energy cost.
         """
         if "real_stock" in self.state:
-            if not self.state.get("real_wear"):
-                self._migrate_real_wear(hist, bp)
             return False
-        self.state["real_wear"] = True
         self.state["real_stock"] = {"kwh": 0.0, "value": 0.0}
-        rows = {_parse_time(h["start"]): h for h in self.state["hours"]}
-        near = None
-        for t in sorted(t for t in hist if rows and min(rows) <= t <= max(rows)):
-            h = rows.get(t)
-            near = h or near
-            # An hour from 23 was never booked before 0.20.0: count it at the price of the hour before
-            self._book_real_hour(t, hist[t], float(near["price"]), float(near["sell"]), bp, cash_booked=h is not None)
+        for t, h in self._stored_hours(hist):
+            self._book_real_hour(t, hist[t], float(h["price"]), float(h["sell"]), bp,
+                                 cash_booked=_parse_time(h["start"]) == t)
         return True
-
-    def _migrate_real_wear(self, hist, bp: BatteryParams) -> None:
-        """Take off the wear from the stored days when upgrading from 0.20.0, which did not count it."""
-        self.state["real_wear"] = True
-        booked = [_parse_time(h["start"]) for h in self.state["hours"]]
-        for t in (t for t in hist if booked and min(booked) <= t <= max(booked)):
-            d = self.state["days"].get(t.date().isoformat(), {})
-            if "real" in d:
-                d["real"] = round(d["real"] - max(0.0, hist[t].get("b_out", 0.0)) * bp.wear_cost, 3)
 
     def _sync_real_stock(self, t: datetime, bp: BatteryParams) -> None:
         """Follow the real state of charge, so measurement errors and losses do not add up.
@@ -1526,6 +1559,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return
         soc = float(self.state["soc"])
         sync_real = self._migrate_real_stock(hist, bp)
+        self._migrate_real_costs(hist, bp)
         for t in todo:
             row = plan.get(t.isoformat())
             # The price sensor drops yesterday at midnight, before the hour from 23 is booked:
@@ -1586,6 +1620,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.state["savings"][day] = round(self.state["savings"].get(day, 0.0) + cost_without - cost_with, 3)
             d = self.state["days"].setdefault(day, {})
             self._book_real_hour(t, hist[t], price, sell, bp)
+            self._book_real_costs(t, hist[t], price, bp)
             sync_real = True
             pv_act = hist[t].get("pv")
             for key, val in (("solar", cost_without), ("batt", cost_with), ("load_act", self._cons(hist[t])),
@@ -1672,10 +1707,10 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "history": self.state["hours"],
             "current_action": cur["action"] if cur else None,
             "real_soc_pct": self.real_soc_pct(),
-            "real_saving_today": days.get(today.isoformat(), {}).get("real"),
+            "real_saving_today": self._real_saving(days.get(today.isoformat(), {})),
             "real_soc_since": self.real_soc_since(),
             "real_soc_kwh": None if (rk := self.real_soc_kwh()) is None else round(rk, 2),
-            "real_saving_month": (round(sum(v["real"] for k, v in days.items() if k.startswith(ym) and "real" in v), 2)
+            "real_saving_month": (round(sum(self._real_saving(v) for k, v in days.items() if k.startswith(ym) and "real" in v), 2)
                                   if any("real" in v for k, v in days.items() if k.startswith(ym)) else None),
             "soc_kwh": round(float(self.state["soc"]), 2),
             "soc_pct": round(100 * float(self.state["soc"]) / self.params.capacity_kwh, 1),

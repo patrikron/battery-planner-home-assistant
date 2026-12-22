@@ -55,6 +55,7 @@ CONF_BATT_POWER_ENTITY = "battery_power_entity"
 CONF_SLEEP_HOLD = "sleep_hold"
 CONF_MIN_GRID_GAIN = "min_grid_gain_kr"
 CONF_SAVE_CHEAP = "save_cheap"
+CONF_REAL_WEAR = "real_saving_wear"  # take wear off the real battery's saving
 CONF_FUSE_GUARD = "fuse_guard"                       # who limits the charge rate for the fuse
 CONF_BALANCER_LIMIT_ENTITY = "balancer_limit_entity"  # Fasbalanserare's "Tilldelad" sensor for the battery
 GUARD_OWN = "eget"              # this planner's PhaseGuard (needs three phase sensors)
@@ -96,6 +97,7 @@ DEFAULTS = {
     CONF_SLEEP_HOLD: False,
     CONF_MIN_GRID_GAIN: 0.0,
     CONF_SAVE_CHEAP: False,
+    CONF_REAL_WEAR: True,
     CONF_FUSE_GUARD: GUARD_OWN,
 }
 
