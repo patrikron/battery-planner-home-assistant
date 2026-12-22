@@ -1022,10 +1022,13 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         prefix = str(self._opt(CONF_INVERTER_PREFIX) or "") if b_in_e or b_out_e else ""
         volt_e = f"sensor.{prefix}_battery_voltage" if prefix else None
         pv_w_e = f"sensor.{prefix}_pv_power" if prefix else None
-        ids |= {e for e in (volt_e, pv_w_e) if e}
+        # What goes in from sun and battery but not out to the house is the inverter's own use
+        batt_w_e = (self._opt(CONF_BATT_POWER_ENTITY) or f"sensor.{prefix}_battery_power") if prefix else None
+        ac_w_e = f"sensor.{prefix}_ac_output_power" if prefix else None
+        ids |= {e for e in (volt_e, pv_w_e, batt_w_e, ac_w_e) if e}
         start = dt_util.utcnow() - timedelta(days=HISTORY_DAYS)
         stats = await get_instance(self.hass).async_add_executor_job(
-            statistics_during_period, self.hass, start, None, ids, "hour", None, {"change", "mean"}
+            statistics_during_period, self.hass, start, None, ids, "hour", {"power": "W"}, {"change", "mean"}
         )
 
         def rows(eid, key):
@@ -1047,6 +1050,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         rp = rows(pv_e, "change")
         rbi, rbo = rows(b_in_e, "change"), rows(b_out_e, "change")
         rvolt, rpw = rows(volt_e, "mean"), rows(pv_w_e, "mean")
+        rbw, rac = rows(batt_w_e, "mean"), rows(ac_w_e, "mean")
         if phases:
             self._imbalance = imbalance_factors([{t: abs(v) for t, v in rows(p, "mean").items()} for p in phases])
         out = {}
@@ -1062,7 +1066,8 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                       "pv": pv, "imp_raw": raw_imp, "exp_raw": raw_exp,
                       "b_in": rbi.get(t, 0.0), "b_out": rbo.get(t, 0.0),
                       "awake": rbi.get(t, 0.0) + rbo.get(t, 0.0) > 0 or rvolt.get(t, 0.0) >= WAKE_VOLTAGE_V,
-                      "sun": (pv or 0.0) > 0 or rpw.get(t, 0.0) > SUN_W}
+                      "sun": (pv or 0.0) > 0 or rpw.get(t, 0.0) > SUN_W,
+                      "own_kwh": max(0.0, rpw.get(t, 0.0) - rbw[t] - rac[t]) / 1000 if t in rbw and t in rac else None}
         return out
 
     async def _outdoor_forecast(self, horizon: list[datetime], fallback: float | None) -> list[float]:
@@ -1481,9 +1486,13 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         They are kept apart so that wear can be switched on and off for all days. The own
         consumption only counts in hours without sun: the sun keeps the inverter awake anyway.
+        It is the measured loss (conversion included), or the setting when it was not measured.
         """
         wear = max(0.0, row.get("b_out", 0.0)) * bp.wear_cost
-        idle = idle_cost(price, bp) if row.get("awake") and not row.get("sun") else 0.0
+        idle = 0.0
+        if row.get("awake") and not row.get("sun"):
+            own = row.get("own_kwh")
+            idle = idle_cost(price, bp) if own is None else own * price
         if wear == 0 and idle == 0:
             return
         d = self.state["days"].setdefault(t.date().isoformat(), {})

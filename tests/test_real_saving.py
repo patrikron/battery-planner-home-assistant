@@ -181,6 +181,16 @@ async def test_wear_can_be_left_out_and_own_consumption_only_counts_without_sun(
         assert abs(_kr(c, day) - expect) < 1e-6
 
 
+async def test_measured_own_consumption_goes_before_the_setting(hass):
+    t = dt_util.now()
+    c = _coord(hass, idle_consumption_w=160)
+    await _load(c, {})
+    for own, expect in ((0.07, 0.21), (0.0, 0.21), (None, 0.21 + 0.48)):
+        c._book_real_costs(t, {"awake": True, "sun": False, "own_kwh": own}, 3.0, c.params)
+        assert abs(c.state["days"].get(t.date().isoformat(), {})["real_idle"] - expect) < 1e-6
+    c.async_shutdown_listeners()
+
+
 async def test_upgrade_books_the_costs_once_from_either_version(hass, freezer):
     freezer.move_to(dt_util.start_of_local_day() + timedelta(hours=12, minutes=1))
     t = dt_util.now().replace(minute=0, second=0, microsecond=0) - timedelta(hours=1)
@@ -197,7 +207,7 @@ async def test_upgrade_books_the_costs_once_from_either_version(hass, freezer):
         assert abs(_kr(c, day) - 5.1) < 1e-6
 
 
-async def test_history_tells_awake_and_sun(hass):
+async def test_history_tells_awake_sun_and_own_consumption(hass):
     from homeassistant.components.recorder.models import StatisticData, StatisticMetaData
     from homeassistant.components.recorder.statistics import async_import_statistics
     from pytest_homeassistant_custom_component.components.recorder.common import async_wait_recording_done
@@ -210,7 +220,9 @@ async def test_history_tells_awake_and_sun(hass):
             unit_of_measurement="kWh", mean_type=0, unit_class="energy"),
             [StatisticData(start=t, state=float(i), sum=float(i) if eid == "sensor.imp" else 0.0) for i, t in enumerate(hours)])
     for eid, unit, cls, means in (("sensor.inv_battery_voltage", "V", "voltage", (74.0, 73.0, 23.0, None)),
-                                  ("sensor.inv_pv_power", "W", "power", (0.0, 60.0, 0.0, 0.0))):
+                                  ("sensor.inv_pv_power", "W", "power", (0.0, 60.0, 0.0, 0.0)),
+                                  ("sensor.inv_battery_power", "W", "power", (-1232.0, 0.0, 0.0, None)),
+                                  ("sensor.inv_ac_output_power", "kW", "power", (1.062, 0.1, 0.0, None))):
         async_import_statistics(hass, StatisticMetaData(
             has_mean=True, has_sum=False, name=None, source="recorder", statistic_id=eid,
             unit_of_measurement=unit, mean_type=1, unit_class=cls),
@@ -222,3 +234,5 @@ async def test_history_tells_awake_and_sun(hass):
     c.async_shutdown_listeners()
     got = [(hist[dt_util.as_local(t)]["awake"], hist[dt_util.as_local(t)]["sun"]) for t in hours]
     assert got == [(True, False), (True, True), (False, False), (False, False)]   # deep sleep reports nothing
+    own = [hist[dt_util.as_local(t)]["own_kwh"] for t in hours]
+    assert abs(own[0] - 0.17) < 1e-6 and own[1:] == [0.0, 0.0, None]
