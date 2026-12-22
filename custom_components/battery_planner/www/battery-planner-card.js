@@ -874,10 +874,10 @@ class BatteryPlannerCard extends HTMLElement {
       .savebox .sbr.total b { font-weight:700; }
       .savebox .sbn { opacity:.7; font-size:12px; padding-top:6px; }
       .savebox .sbsub { margin-top:10px; padding-top:8px; border-top: 1px dashed rgba(127,127,127,.4); font-weight:600; }
-      .head { display:flex; justify-content:space-between; align-items:center; margin-bottom:12px; }
-      .title { font-size:1.15em; font-weight:600; display:flex; align-items:center; gap:8px; }
-      .badge { font-size:0.65em; font-weight:500; padding:2px 8px; border-radius:10px; border:1px solid ${C.muted}; color:${C.muted}; }
-      .chip { display:flex; align-items:center; gap:6px; padding:4px 12px; border-radius:16px; font-size:0.9em; background:rgba(127,127,127,0.15); }
+      .head { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:12px; }
+      .title { flex:1; min-width:0; font-size:1.15em; font-weight:600; display:flex; flex-wrap:wrap; align-items:center; gap:4px 8px; }
+      .badge { white-space:nowrap; font-size:0.65em; font-weight:500; padding:2px 8px; border-radius:10px; border:1px solid ${C.muted}; color:${C.muted}; }
+      .chip { flex:none; white-space:nowrap; display:flex; align-items:center; gap:6px; padding:4px 12px; border-radius:16px; font-size:0.9em; background:rgba(127,127,127,0.15); }
       .chip.charge { color:${C.cyan}; background:rgba(34,195,230,0.15); }
       .chip.discharge { color:${C.amber}; background:rgba(245,165,36,0.15); }
       .chip ha-icon { --mdc-icon-size:18px; }
