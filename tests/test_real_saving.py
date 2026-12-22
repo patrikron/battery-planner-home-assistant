@@ -236,3 +236,39 @@ async def test_history_tells_awake_sun_and_own_consumption(hass):
     assert got == [(True, False), (True, True), (False, False), (False, False)]   # deep sleep reports nothing
     own = [hist[dt_util.as_local(t)]["own_kwh"] for t in hours]
     assert abs(own[0] - 0.17) < 1e-6 and own[1:] == [0.0, 0.0, None]
+
+
+async def test_planned_saving_keeps_the_cost_of_energy_left_in_the_battery(hass, freezer):
+    """Charging for days without known prices is not a loss, and stored energy is no free gain."""
+    mid = dt_util.start_of_local_day()
+
+    def raw(day, values):
+        return [{"start": (mid + timedelta(days=day, hours=h)).isoformat(),
+                 "end": (mid + timedelta(days=day, hours=h + 1)).isoformat(), "value": v} for h, v in enumerate(values)]
+
+    hass.states.async_set("sensor.sell", "1", {"raw_today": raw(0, [0.1] * 24), "raw_tomorrow": raw(1, [0.1] * 24)})
+    hist = {mid + timedelta(hours=h): _row(1.0) for h in range(-24 * 27, 21)}
+    freezer.move_to(mid + timedelta(hours=21, minutes=2))
+
+    async def history():
+        return hist
+
+    async def plan(tomorrow, terminal, state):
+        hass.states.async_set("sensor.price", "4", {"raw_today": raw(0, [4.0] * 24), "raw_tomorrow": raw(1, tomorrow)})
+        c = _coord(hass, price_entity="sensor.price", sell_entity="sensor.sell", grid_import_entity="sensor.imp",
+                   grid_export_entity="sensor.exp", soc_entity="", capacity_kwh=20)
+        c._history = history
+        c._terminal_value = lambda *_: terminal
+        await _load(c, state)
+        data = await c._async_update_data()
+        c.async_shutdown_listeners()
+        return data
+
+    # An empty battery is filled at the end of tomorrow, and nothing is used before the prices end
+    data = await plan([4.0] * 20 + [2.0] * 4, 5.0, {"soc": 2.0})
+    assert sum(r["grid_charge"] * r["price"] for r in data["plan"]) > 20
+    assert abs(data["planned_saving"]) < 0.01
+    # Energy that cost 3 kr is used at 4 kr: 1 kr per kWh, not 4
+    data = await plan([4.0] * 24, 0.0, {"soc": 12.0, "stock": {"kwh": 10.0, "value": 30.0}})
+    assert abs(sum(r["to_load"] for r in data["plan"]) - 10) < 0.3
+    assert abs(data["planned_saving"] - 10.0) < 0.3
