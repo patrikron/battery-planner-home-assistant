@@ -1,0 +1,161 @@
+"""Riktig besparing: elen i batteriet räknas till vad den kostade."""
+from datetime import timedelta
+from types import SimpleNamespace
+
+from homeassistant.util import dt as dt_util
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+from custom_components.battery_planner.const import DOMAIN
+from custom_components.battery_planner.coordinator import BatteryPlannerCoordinator
+from custom_components.battery_planner.optimizer import BatteryParams, HourPlan, real_stock_step, without_battery
+
+
+def _coord(hass, **data):
+    entry = MockConfigEntry(domain=DOMAIN, data={"capacity_kwh": 10, "min_soc_pct": 10, "roundtrip_efficiency_pct": 100,
+                                                 "wear_cost": 0.0, "soc_entity": "sensor.soc", **data})
+    entry.add_to_hass(hass)
+    return BatteryPlannerCoordinator(hass, entry)
+
+
+def _row(imp, b_in=0.0, b_out=0.0):
+    load, surplus = without_battery(imp, 0.0, 0.0, b_in, b_out)
+    return {"imp": load, "exp": surplus, "heat": 0.0, "out": None, "fire": None, "pv": 0.0,
+            "imp_raw": imp, "exp_raw": 0.0, "b_in": b_in, "b_out": b_out}
+
+
+async def _load(c, state):
+    async def load():
+        return state
+
+    c._store.async_load = load
+    await c.async_load()
+
+
+def test_hour_that_charges_and_discharges():
+    bp = BatteryParams(capacity_kwh=10, eff_charge=1.0, eff_discharge=1.0)
+    # 4 kWh for 4 kr, 2 more for 8 kr and 3 out: half of the 12 kr leaves
+    assert real_stock_step(4.0, 4.0, 2.0, 3.0, 8.0, bp) == (3.0, 6.0, 2.0)
+
+
+async def test_charging_day_is_zero_and_use_earns_the_margin(hass, freezer):
+    freezer.move_to(dt_util.start_of_local_day() + timedelta(hours=12, minutes=1))
+    now_h = dt_util.now().replace(minute=0, second=0, microsecond=0)
+    yesterday, today = now_h - timedelta(days=1), now_h - timedelta(hours=1)
+    c = _coord(hass)
+    await _load(c, {"last_hour": (yesterday - timedelta(hours=1)).isoformat()})
+    hist = {yesterday: _row(5.0, b_in=4.0), today: _row(0.0, b_out=2.0)}
+    prices = {yesterday: 2.0, today: 3.5}
+    hass.states.async_set("sensor.soc", "30")          # 2 kWh left above the reserve
+    c._book_finished_hours(hist, prices, {}, c.params)
+    c.async_shutdown_listeners()
+    days = c.state["days"]
+    assert abs(days[yesterday.date().isoformat()]["real"]) < 1e-6
+    assert abs(days[today.date().isoformat()]["real"] - 3.0) < 1e-6      # 7 kr avoided - 4 kr paid
+    assert abs(c.state["real_stock"]["value"] - 4.0) < 1e-6
+
+
+async def test_what_is_left_of_the_cost_is_booked_at_the_reserve(hass):
+    c = _coord(hass)
+    await _load(c, {"real_stock": {"kwh": 1.0, "value": 2.0}})
+    t = dt_util.now()
+    for unknown in ("unknown", "0"):                   # asleep or restarting: nothing is booked
+        hass.states.async_set("sensor.soc", unknown)
+        c._sync_real_stock(t, c.params)
+        assert c.state["real_stock"]["value"] == 2.0
+    hass.states.async_set("sensor.soc", "10")
+    c._sync_real_stock(t, c.params)
+    c.async_shutdown_listeners()
+    assert c.state["real_stock"] == {"kwh": 0.0, "value": 0.0}
+    assert c.state["days"][t.date().isoformat()]["real"] == -2.0
+
+
+async def test_upgrade_moves_the_charge_cost_to_the_day_it_is_used(hass, freezer):
+    freezer.move_to(dt_util.start_of_local_day() + timedelta(hours=12, minutes=1))
+    now_h = dt_util.now().replace(minute=0, second=0, microsecond=0)
+    mid = dt_util.start_of_local_day()
+    t22, t23, t11 = mid - timedelta(hours=2), mid - timedelta(hours=1), now_h - timedelta(hours=1)
+    day1, day2 = t22.date().isoformat(), t11.date().isoformat()
+    hour = {"grid_charge": 0.0, "solar_charge": 0.0, "to_load": 0.0, "to_grid": 0.0, "soc_end": 1.0, "saving": 0.0, "sell": 1.0}
+    c = _coord(hass)
+    # Booked as cash before: 4 kr paid at 22; 23 was never booked; 12 kr avoided the day after
+    await _load(c, {"last_hour": t11.isoformat(), "stock": {"kwh": 0.0, "value": 0.0},
+                    "hours": [{**hour, "start": t22.isoformat(), "price": 2.0},
+                              {**hour, "start": t11.isoformat(), "price": 3.0}],
+                    "days": {day1: {"real": -4.0}, day2: {"real": 12.0}}})
+    hist = {t22: _row(3.0, b_in=2.0), t23: _row(3.0, b_in=2.0), t11: _row(0.0, b_out=4.0)}
+    hass.states.async_set("sensor.soc", "10")
+    c._book_finished_hours(hist, {}, {}, c.params)
+    assert abs(c.state["days"][day1]["real"]) < 1e-6
+    assert abs(c.state["days"][day2]["real"] - 4.0) < 1e-6     # 12 kr avoided - 8 kr paid
+    c._book_finished_hours(hist, {}, {}, c.params)              # only once
+    c.async_shutdown_listeners()
+    assert abs(c.state["days"][day2]["real"] - 4.0) < 1e-6
+
+
+async def test_hour_before_midnight_is_booked_at_the_plans_price(hass, freezer):
+    mid = dt_util.start_of_local_day() + timedelta(days=1)
+    freezer.move_to(mid + timedelta(minutes=1))
+    t = mid - timedelta(hours=1)
+    c = _coord(hass)
+    row = {"start": t.isoformat(), "price": 2.0, "sell": 1.0, "load": 1.0, "grid_charge": 0.0, "solar_charge": 0.0,
+           "to_load": 0.0, "to_grid": 0.0}
+    await _load(c, {"last_hour": (t - timedelta(hours=1)).isoformat(), "plan": [row],
+                    "real_stock": {"kwh": 0.0, "value": 0.0}})
+    hass.states.async_set("sensor.soc", "40")
+    c._book_finished_hours({t: _row(4.0, b_in=3.0)}, {mid: 9.0}, {}, c.params)   # yesterday is gone from the prices
+    c.async_shutdown_listeners()
+    assert c.state["last_hour"] == t.isoformat()
+    assert abs(c.state["real_stock"]["value"] - 6.0) < 1e-6
+
+
+async def test_a_started_day_is_remembered_until_midnight_or_a_higher_limit(hass):
+    c = _coord(hass)
+    await _load(c, {})
+    today = dt_util.now().date()
+    idle = SimpleNamespace(hours=[HourPlan(0, 5.0, 5.0)])
+    using = SimpleNamespace(hours=[HourPlan(0, 5.0, 4.0, to_load=1.0)])
+    bp = BatteryParams(capacity_kwh=10, min_grid_gain=8)
+    c._note_use_day(today, idle, bp)
+    assert c._run_days(today, bp) == set()
+    c._note_use_day(today, using, bp)
+    assert c._run_days(today, bp) == {today}
+    assert c._run_days(today + timedelta(days=1), bp) == set()
+    assert c._run_days(today, BatteryParams(capacity_kwh=10, min_grid_gain=9)) == set()
+    assert c._run_days(today, BatteryParams(capacity_kwh=10, min_grid_gain=5)) == {today}
+    c.async_shutdown_listeners()
+
+
+async def test_the_evening_is_finished_when_little_is_left(hass, freezer):
+    """The whole flow: the day passes the limit at 18, and is not stopped at 22."""
+    mid = dt_util.start_of_local_day()
+
+    def raw(day, values):
+        return [{"start": (mid + timedelta(days=day, hours=h)).isoformat(),
+                 "end": (mid + timedelta(days=day, hours=h + 1)).isoformat(), "value": v} for h, v in enumerate(values)]
+
+    flat = raw(0, [1.0] * 24), raw(1, [1.0] * 24)
+    hass.states.async_set("sensor.price", "3", {"raw_today": raw(0, [2.0] * 18 + [4.0] * 6), "raw_tomorrow": raw(1, [2.0] * 24)})
+    hass.states.async_set("sensor.sell", "1", {"raw_today": flat[0], "raw_tomorrow": flat[1]})
+    c = _coord(hass, price_entity="sensor.price", sell_entity="sensor.sell", grid_import_entity="sensor.imp",
+               grid_export_entity="sensor.exp", soc_entity="", save_cheap=True, min_grid_gain_kr=5, capacity_kwh=20)
+    hist = {mid + timedelta(hours=h): _row(1.0) for h in range(-24 * 27, 18)}
+
+    async def history():
+        return hist
+
+    c._history = history
+    await _load(c, {"soc": 15.0})
+
+    async def used_now(hour):
+        freezer.move_to(mid + timedelta(hours=hour, minutes=2))
+        data = await c._async_update_data()
+        return data["plan"][0]["to_load"], data
+
+    assert (await used_now(18))[0] > 0.5
+    c.state["soc"] = 10.0
+    kwh, data = await used_now(22)
+    assert kwh > 0.5
+    use_day = c.state.pop("use_day")                    # without the memory the battery stops here
+    assert (await used_now(22))[0] == 0
+    assert use_day == {"day": mid.date().isoformat(), "limit": 5.0}
+    c.async_shutdown_listeners()

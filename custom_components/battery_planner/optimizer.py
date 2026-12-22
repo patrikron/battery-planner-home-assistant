@@ -182,7 +182,8 @@ def saved_value(typical_price: float, bp: BatteryParams) -> float:
 
 
 def optimize(price, sell, load, surplus, grid_room, soc0: float, bp: BatteryParams,
-             terminal_value: float | None = None, export_cap=None, days=None, no_discharge=None) -> PlanResult:
+             terminal_value: float | None = None, export_cap=None, days=None, no_discharge=None,
+             run_days=()) -> PlanResult:
     """Return the cost-minimising plan for the horizon.
 
     terminal_value: kr per kWh left in the battery at the end of the horizon.
@@ -206,7 +207,7 @@ def optimize(price, sell, load, surplus, grid_room, soc0: float, bp: BatteryPara
         terminal_value = default_terminal_value(price, bp)
     if bp.min_grid_gain > 0:
         return _with_min_gain(price, sell, load, surplus, grid_room, soc0, bp, terminal_value, export_cap,
-                              days, no_discharge)
+                              days, no_discharge, run_days)
     if export_cap is None and bp.allow_export and bp.sell_buffer > 0:
         hi_load = [l * (1 + bp.sell_buffer) for l in load]
         hi_room = [max(0.0, r - (hl - l)) for r, l, hl in zip(grid_room, load, hi_load)]
@@ -264,13 +265,17 @@ def optimize(price, sell, load, surplus, grid_room, soc0: float, bp: BatteryPara
 
 
 def _with_min_gain(price, sell, load, surplus, grid_room, soc0, bp, terminal_value, export_cap,
-                   days=None, no_discharge=None) -> PlanResult:
+                   days=None, no_discharge=None, run_days=()) -> PlanResult:
     """Keep the plan's grid charging only when it gains at least ``bp.min_grid_gain`` kr, and
     with ``days`` (a day key per hour) use the battery on a day only when that gains as much.
 
     A gain is the plan's cost (with the energy left at the end valued at ``terminal_value``)
     compared with the best plan without it: charging only from the sun, or keeping the battery
     that day. Losses, the battery's own consumption and wear are part of both costs.
+
+    ``run_days`` are days that already passed the limit and have started to use the battery.
+    They are not checked again: only what is left of the day would be compared with a limit
+    meant for the whole day, so the battery would stop in the middle of the evening.
     """
     bp0 = replace(bp, min_grid_gain=0.0)
 
@@ -300,7 +305,7 @@ def _with_min_gain(price, sell, load, surplus, grid_room, soc0, bp, terminal_val
         while changed:
             changed = False
             for d in order:
-                if str(d) in alt:
+                if str(d) in alt or d in run_days:
                     continue
                 hrs = [k for k, dk in enumerate(days) if dk == d]
                 if sum(plan.hours[k].to_load + plan.hours[k].to_grid for k in hrs) <= 0.05:
@@ -467,6 +472,20 @@ def stock_step(kwh: float, value: float, new_kwh: float, charge_cost: float) -> 
     else:
         new_value = 0.0
     return new_kwh, new_value, new_value - value
+
+
+def real_stock_step(kwh: float, value: float, b_in: float, b_out: float, charge_cost: float,
+                    bp: BatteryParams) -> tuple[float, float, float]:
+    """``stock_step()`` for the real battery, from its measured energy in and out during an hour.
+
+    An hour can both charge and discharge, so the charge is added first and what leaves then
+    takes its share. Returns (new kwh, new value, change in value).
+    """
+    full = kwh + b_in * bp.eff_charge
+    cost = value + (max(0.0, charge_cost) if b_in > 0 else 0.0)
+    left = max(0.0, full - b_out / bp.eff_discharge)
+    new_value = cost * left / full if full > 1e-9 else 0.0
+    return left, new_value, new_value - value
 
 
 def expected_saving(hours: list[HourPlan], soc0: float, stock_kwh: float, stock_value: float,

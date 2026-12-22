@@ -17,7 +17,7 @@
  * type: custom:battery-planner-health-card     solprognosens källa och batteriets slitage
  * entity: sensor.batteriplanerare_plan   (valfri, standard)
  */
-const CARD_VERSION = "0.19.1";
+const CARD_VERSION = "0.20.0";
 
 const C = {
   bg: "var(--ha-card-background, var(--card-background-color, #14161b))",
@@ -469,7 +469,9 @@ class BatteryPlannerCard extends HTMLElement {
     // The battery covers the house in Load first unless the discharge rate is 0 %. Read the rate
     // live: the attribute is only refreshed with the plan, so it lagged after a write.
     const rate = this._liveRate(s) ?? 100;
-    const used = !charging && (n.priority === "Grid first" ? (n.discharge_pct || 0) > 0 : rate > 0);
+    // A stop level just under the charge ("Spara billig el", sleep) holds the battery still in Load first
+    const held = n.hold_stop_pct !== undefined && n.hold_stop_pct !== null;
+    const used = !charging && !held && (n.priority === "Grid first" ? (n.discharge_pct || 0) > 0 : rate > 0);
     if (stop.state === "on") {
       return `<button class="ctrl on" data-toggle="${c.stop_entity}" aria-pressed="true" title="Batteriet står still tills du trycker igen eller nästa nätladdning. Tryck för att följa planen.">
           <ha-icon icon="mdi:battery-off-outline"></ha-icon>Batteriet stoppat · följ planen</button>
