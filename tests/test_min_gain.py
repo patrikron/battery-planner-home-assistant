@@ -77,3 +77,25 @@ def test_keeping_a_later_day_rechecks_the_days_before():
     gated = optimize(price, sell, load, surplus, room, soc0, bp, 2.0, days=days)
     assert sum(h.to_load + h.to_grid for h in gated.hours) < 0.05   # neither day gains 3 kr
     assert [d["dag"] for d in gated.use_skipped] == ["0", "1"]
+
+
+def test_a_day_that_started_is_not_stopped_when_little_is_left():
+    # The evening gains more than the limit as a whole, but its last hours do not
+    price = [3.5] * 6 + [2.0] * 24
+    n = len(price)
+    sell, load, surplus, room = [0.3] * n, [1.5] * n, [0.0] * n, [0.0] * n
+    days = [0] * 6 + [1] * 24
+    bp = _bp(min_grid_gain=5, hold_sleeps=True)
+
+    def used(k, **kw):
+        r = optimize(price[k:], sell[k:], load[k:], surplus[k:], room[k:], 25.0 - 1.55 * k, bp, 2.2, days=days[k:], **kw)
+        return r, sum(h.to_load for h in r.hours[:6 - k])
+
+    assert used(0)[1] > 5                                  # the whole evening pays
+    stopped, kwh = used(4)
+    assert kwh == 0 and stopped.use_skipped                # what is left alone does not
+    kept_on, kwh = used(4, run_days={0})
+    assert kwh > 2 and not kept_on.use_skipped
+    # Only the started day is let through: another day under the limit is still kept
+    other, kwh = used(4, run_days={1})
+    assert kwh == 0
