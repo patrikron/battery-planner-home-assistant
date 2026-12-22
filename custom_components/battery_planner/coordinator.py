@@ -1398,6 +1398,11 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 price[:k], sell[:k], load[:k], surplus[:k], room[:k], bp,
                 parts=self._saving_parts, part_of=lambda i: 1 if i >= n else None,
             ) - self._saving_rest_today
+        # The whole horizon, counted the same way: energy left in the battery when the known
+        # prices end keeps what it cost, so charging for later is not shown as a loss
+        self._saving_ahead = expected_saving(
+            result.hours, soc_virtual, stock["kwh"], stock["value"], price, sell, load, surplus, room, bp,
+        )
         # A day the battery is kept because using it gained too little ("Minsta vinst"): what
         # using it would have looked like, for the card's details box
         self._saving_alt = None
@@ -1727,7 +1732,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "saving_month": round(month, 2),
             "saving_total": round(sum(sav.values()), 2),
             "saving_daily": sav,
-            "planned_saving": round(result.saving, 2),
+            "planned_saving": round(self._saving_ahead, 2),
             "grid_gain": None if result.grid_gain is None and not result.use_skipped else {
                 "vinst": None if result.grid_gain is None else round(result.grid_gain, 2),
                 "grans": self.params.min_grid_gain, "hoppad": result.grid_skipped,
