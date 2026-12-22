@@ -159,3 +159,28 @@ async def test_the_evening_is_finished_when_little_is_left(hass, freezer):
     assert (await used_now(22))[0] == 0
     assert use_day == {"day": mid.date().isoformat(), "limit": 5.0}
     c.async_shutdown_listeners()
+
+
+async def test_wear_is_taken_off_what_the_battery_delivers(hass):
+    c = _coord(hass, wear_cost=0.15)
+    await _load(c, {"real_stock": {"kwh": 5.0, "value": 5.0}, "real_wear": True})
+    t = dt_util.now()
+    c._book_real_hour(t, _row(0.0, b_out=2.0), 3.0, 1.0, c.params)
+    c.async_shutdown_listeners()
+    assert abs(c.state["days"][t.date().isoformat()]["real"] - 3.7) < 1e-6   # 6 kr - 2 kr stored - 0.3 kr wear
+
+
+async def test_upgrade_takes_off_wear_once_from_either_version(hass, freezer):
+    freezer.move_to(dt_util.start_of_local_day() + timedelta(hours=12, minutes=1))
+    t = dt_util.now().replace(minute=0, second=0, microsecond=0) - timedelta(hours=1)
+    day = t.date().isoformat()
+    hour = {"start": t.isoformat(), "price": 3.0, "sell": 1.0, "grid_charge": 0.0, "solar_charge": 0.0, "to_load": 0.0,
+            "to_grid": 0.0, "soc_end": 1.0, "saving": 0.0}
+    for extra in ({}, {"real_stock": {"kwh": 0.0, "value": 0.0}}):      # 0.19.1 and 0.20.0
+        c = _coord(hass, wear_cost=0.15)
+        await _load(c, {"last_hour": t.isoformat(), "stock": {"kwh": 0.0, "value": 0.0}, "hours": [dict(hour)],
+                        "days": {day: {"real": 6.0}}, **extra})
+        for _ in range(2):
+            c._book_finished_hours({t: _row(0.0, b_out=2.0)}, {}, {}, c.params)
+        c.async_shutdown_listeners()
+        assert abs(c.state["days"][day]["real"] - 5.7) < 1e-6

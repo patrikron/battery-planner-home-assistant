@@ -1451,7 +1451,8 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Book what the real battery saved in an hour: the meter against the house without it.
 
         The energy in the battery is counted at what it cost, like the virtual battery's, so a
-        day pays for the energy it uses and not for the energy it stores.
+        day pays for the energy it uses and not for the energy it stores. Wear is taken off per
+        kWh delivered, as in the plan and the virtual battery's booking.
         """
         load, surplus = row["imp"], row["exp"]
         raw_imp, raw_exp = row.get("imp_raw", load), row.get("exp_raw", surplus)
@@ -1465,7 +1466,8 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         stock["kwh"], stock["value"], d_value = real_stock_step(
             stock["kwh"], stock["value"], b_in, b_out, gave - cash, bp)
         d = self.state["days"].setdefault(t.date().isoformat(), {})
-        d["real"] = round(d.get("real", 0.0) + (0.0 if cash_booked else cash) + d_value, 3)
+        d["real"] = round(d.get("real", 0.0) + (0.0 if cash_booked else cash) + d_value
+                          - b_out * bp.wear_cost, 3)
 
     def _migrate_real_stock(self, hist, bp: BatteryParams) -> bool:
         """Value the energy in the real battery when upgrading from <= 0.19.1.
@@ -1474,7 +1476,10 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         change in what the stored energy cost.
         """
         if "real_stock" in self.state:
+            if not self.state.get("real_wear"):
+                self._migrate_real_wear(hist, bp)
             return False
+        self.state["real_wear"] = True
         self.state["real_stock"] = {"kwh": 0.0, "value": 0.0}
         rows = {_parse_time(h["start"]): h for h in self.state["hours"]}
         near = None
@@ -1484,6 +1489,15 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # An hour from 23 was never booked before 0.20.0: count it at the price of the hour before
             self._book_real_hour(t, hist[t], float(near["price"]), float(near["sell"]), bp, cash_booked=h is not None)
         return True
+
+    def _migrate_real_wear(self, hist, bp: BatteryParams) -> None:
+        """Take off the wear from the stored days when upgrading from 0.20.0, which did not count it."""
+        self.state["real_wear"] = True
+        booked = [_parse_time(h["start"]) for h in self.state["hours"]]
+        for t in (t for t in hist if booked and min(booked) <= t <= max(booked)):
+            d = self.state["days"].get(t.date().isoformat(), {})
+            if "real" in d:
+                d["real"] = round(d["real"] - max(0.0, hist[t].get("b_out", 0.0)) * bp.wear_cost, 3)
 
     def _sync_real_stock(self, t: datetime, bp: BatteryParams) -> None:
         """Follow the real state of charge, so measurement errors and losses do not add up.
