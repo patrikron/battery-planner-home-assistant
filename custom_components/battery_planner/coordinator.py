@@ -21,7 +21,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from homeassistant.util import dt as dt_util
 
 from .const import (
-    CONF_ALLOW_EXPORT, CONF_CAPACITY, CONF_EFFICIENCY, CONF_EXPORT_ENTITY, CONF_FIRE_ENTITY, CONF_IDLE_W, CONF_MIN_GRID_GAIN,
+    CONF_ALLOW_EXPORT, CONF_CAPACITY, CONF_EFFICIENCY, CONF_EXPORT_ENTITY, CONF_FIRE_ENTITY, CONF_IDLE_W, CONF_MIN_GRID_GAIN, CONF_WAKE_COST,
     CONF_FIRE_THRESHOLD, CONF_FUSE_A, CONF_HEATING_ENTITIES, CONF_OUTDOOR_ENTITY, CONF_WEATHER_ENTITY,
     CONF_IMPORT_ENTITY, CONF_MAX_CHARGE, CONF_MAX_DISCHARGE, CONF_MIN_SOC, CONF_PRICE_ENTITY,
     CONF_SELL_ENTITY, CONF_SELL_BUFFER, CONF_SELL_MARGIN, CONF_WEAR_COST, DEFAULTS, DOMAIN, FORECAST_WEEKS, HISTORY_DAYS,
@@ -63,6 +63,7 @@ def _hour(t: datetime) -> datetime:
 
 
 SUN_W = 5.0          # mean solar power that counts as an hour with solar production
+MIN_SESSION_KWH = 0.3  # an hour that charges less is not part of a charging session
 HOURS_KEEP = 24 * 8  # hours of booked history shown in the card
 
 
@@ -142,6 +143,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             wear_cost=float(self._opt(CONF_WEAR_COST)),
             idle_kw=float(self._opt(CONF_IDLE_W) or 0) / 1000,
             min_grid_gain=float(self._opt(CONF_MIN_GRID_GAIN) or 0),
+            wake_cost=float(self._opt(CONF_WAKE_COST) or 0),
             hold_sleeps=bool(self._opt(CONF_SAVE_CHEAP)),
             allow_export=bool(self._opt(CONF_ALLOW_EXPORT)),
             sell_margin=float(self._opt(CONF_SELL_MARGIN)),
@@ -227,6 +229,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.state.setdefault("correction", {})       # "hour" -> factor
         self.state.setdefault("errors", [])           # [ [iso, forecast, actual], ... ]
         self.state.setdefault("plan", [])             # stored plan rows
+        self.state.setdefault("unbooked", [])         # rows of past hours that still wait for statistics
         self.state.setdefault("last_hour", None)      # iso of last booked hour
         self.state.setdefault("days", {})             # "YYYY-MM-DD" -> scenario costs, forecast vs actual
         self.state.setdefault("pv_pairs", [])         # [ [iso, raw forecast, actual], ... ]
@@ -836,6 +839,29 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             seen = max(seen, self._rest_ended)   # it stood still because we stopped it; give it time to start
         return (dt_util.utcnow() - seen).total_seconds() > WAKE_STALE_S
 
+    def _awake_now(self, now_h: datetime) -> bool:
+        """Is the battery awake when a new plan starts, so that using it this hour wakes nothing?
+
+        An hour the plan has already started to use counts as awake, so a charge that has begun is
+        not dropped. Otherwise the real battery's sensors tell, and without them (or in shadow
+        mode) what the plan did the hour before."""
+        made = _parse_time(self.state.get("plan_time"))
+        started = made is not None and _hour(made) == _hour(now_h)
+
+        def active(t: datetime) -> bool:
+            return any(_parse_time(r.get("start")) == t and r.get("action") != "idle"
+                       for r in self.state.get("plan") or [])
+
+        if started and active(now_h):
+            return True
+        prefix = str(self._opt(CONF_INVERTER_PREFIX) or "")
+        ids = [self._opt(CONF_BATT_POWER_ENTITY)]
+        if prefix:
+            ids += [f"sensor.{prefix}_battery_voltage", f"sensor.{prefix}_battery_power"]
+        if self.controlling and any(i and self.hass.states.get(i) for i in ids):
+            return not self._battery_asleep()
+        return active(now_h - timedelta(hours=1))
+
     def _wake_command(self) -> Command | None:
         """"Använd batteriet" on a sleeping battery: Load first does not wake it (verified 18 dec,
         7 min), but Battery first with grid charge does, in under a minute, before it charges
@@ -1253,6 +1279,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         bp = self.params
         self._book_finished_hours(hist, prices, sells, bp)
+        self._charged = self._last_charge(hist)
 
         now_h = _hour(dt_util.now())
         horizon = sorted(t for t in prices if t >= now_h)[:36]
@@ -1391,17 +1418,20 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         days = ([dt_util.as_local(t).date() for t in horizon]
                 if self._opt(CONF_SAVE_CHEAP) or manual == "charge" else None)
         run_days = self._run_days(now_h.date(), bp)
+        awake_now = self._awake_now(now_h)
         by_hand = bool(manual) or self.sell_now_active
         result = None
         if manual == "charge":
             # The plan fills the battery in the cheapest known hours and keeps the energy
             result = await self.hass.async_add_executor_job(
-                partial(optimize, price, sell, load, surplus, room, soc_now, bp, tv, days=days, run_days=run_days)
+                partial(optimize, price, sell, load, surplus, room, soc_now, bp, tv, days=days, run_days=run_days,
+                        awake_now=awake_now)
             )
         if manual and manual != "charge":
             # A planned grid charge ends "Stoppa"/"Använd batteriet", so the new energy is used as planned
             result = await self.hass.async_add_executor_job(
-                partial(optimize, price, sell, load, surplus, room, soc_now, bp, tv, days=days, run_days=run_days)
+                partial(optimize, price, sell, load, surplus, room, soc_now, bp, tv, days=days, run_days=run_days,
+                        awake_now=awake_now)
             )
             if result.hours and result.hours[0].grid_charge >= MIN_GRID_KWH:
                 self.state["control"]["manual"] = None
@@ -1420,7 +1450,8 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 first = sell_hour(soc_now, price[0], sell[0], load[0], surplus[0], bp, share)
             rest = await self.hass.async_add_executor_job(
                 partial(optimize, price[1:], sell[1:], load[1:], surplus[1:], room[1:], first.soc_end, bp, tv,
-                        days=days[1:] if days else None, run_days=run_days)
+                        days=days[1:] if days else None, run_days=run_days,
+                        awake_now=first.action != "idle")
             )
             for k, hp in enumerate(rest.hours, start=1):
                 hp.index = k
@@ -1430,7 +1461,8 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 bp = replace(bp, allow_export=True)  # so the expected saving counts the sale
         elif result is None:
             result = await self.hass.async_add_executor_job(
-                partial(optimize, price, sell, load, surplus, room, soc_now, bp, tv, days=days, run_days=run_days)
+                partial(optimize, price, sell, load, surplus, room, soc_now, bp, tv, days=days, run_days=run_days,
+                        awake_now=awake_now)
             )
         resting = (self._reward_charging() and self.manual != "stop" and bool(result.hours)
                    and result.hours[0].to_load + result.hours[0].to_grid > 0.05)
@@ -1439,7 +1471,8 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             first = manual_hour(soc_now, price[0], sell[0], load[0], surplus[0], bp, False)
             rest = await self.hass.async_add_executor_job(
                 partial(optimize, price[1:], sell[1:], load[1:], surplus[1:], room[1:], first.soc_end, bp, tv,
-                        days=days[1:] if days else None, run_days=run_days)
+                        days=days[1:] if days else None, run_days=run_days,
+                        awake_now=first.action != "idle")
             )
             for k, hp in enumerate(rest.hours, start=1):
                 hp.index = k
@@ -1447,6 +1480,14 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                              total_cost_without=first.cost_without + rest.total_cost_without)
         if days and not by_hand:
             self._note_use_day(now_h.date(), result, bp)
+        # Hours of the old plan that are not booked yet (at midnight the statistics for the hour
+        # from 23 are not there on the first run) keep their row, with the price
+        rows = {r["start"]: r for r in self.state["unbooked"] + self.state["plan"]}
+        booked = _parse_time(self.state["last_hour"])
+        self.state["unbooked"] = [
+            r for r in rows.values()
+            if (t := _parse_time(r["start"])) < now_h and (booked is None or t > booked)
+        ][-48:]
         self.state["plan"] = [
             {
                 "start": t.isoformat(), "price": round(p, 3), "sell": round(se, 3), "load": round(l, 2), "base": round(bs, 2),
@@ -1658,7 +1699,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Apply the stored plan to every finished hour that has real measurements."""
         last = _parse_time(self.state["last_hour"]) if self.state["last_hour"] else None
         now_h = _hour(dt_util.now())
-        plan = {r["start"]: r for r in self.state["plan"]}
+        plan = {r["start"]: r for r in self.state["unbooked"] + self.state["plan"]}
         todo = sorted(t for t in hist if t < now_h and (last is None or t > last) and t >= now_h - timedelta(hours=48))
         if last is None:  # first run: start booking from now on
             self.state["last_hour"] = (now_h - timedelta(hours=1)).isoformat()
@@ -1746,6 +1787,57 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.state["savings"] = {k: self.state["savings"][k] for k in keep}
         self.state["days"] = {k: self.state["days"][k] for k in sorted(self.state["days"])[-400:]}
 
+    def _last_charge(self, hist) -> dict[str, Any] | None:
+        """The latest charging session among the booked hours, and what it cost.
+
+        With a real battery it is the measured energy, otherwise the virtual battery's. Energy
+        from the grid costs the hour's price, solar energy nothing. Without sun the measured
+        conversion loss is bought too, so it belongs to the cost of the charge.
+        """
+        real = bool(self._opt(CONF_BATT_IN_ENTITY))
+        session: dict[str, Any] | None = None
+        for h in reversed(self.state["hours"]):
+            t = _parse_time(h["start"])
+            if session and t != session["from"] - timedelta(hours=1):
+                break
+            loss = 0.0
+            if real:
+                row = hist.get(t) or {}
+                kwh = max(0.0, row.get("b_in", 0.0))
+                # Charged from what the sun gave beyond the house, as in without_battery()
+                over = (row.get("exp_raw", 0.0) + kwh - row.get("imp_raw", 0.0) - row.get("b_out", 0.0)) if kwh else 0.0
+                sun = min(kwh, max(0.0, over))
+                if not row.get("sun"):
+                    loss = row.get("own_kwh") or 0.0
+            else:
+                kwh, sun = h["grid_charge"] + h["solar_charge"], h["solar_charge"]
+            if kwh < MIN_SESSION_KWH:   # a trickle that keeps the level is no charging session
+                if session:
+                    break
+                continue
+            if session is None:
+                session = {"from": t, "to": t + timedelta(hours=1), "kwh": 0.0, "grid": 0.0, "sun": 0.0,
+                           "loss": 0.0, "cost": 0.0}
+            session["from"] = t
+            for key, val in (("kwh", kwh), ("grid", kwh - sun), ("sun", sun), ("loss", loss),
+                             ("cost", (kwh - sun + loss) * h["price"])):
+                session[key] += val
+        return session
+
+    def _charge_status(self) -> dict[str, Any] | None:
+        """The latest charging session for the card. It goes on if the plan charges this hour too."""
+        s = getattr(self, "_charged", None)
+        if not s:
+            return None
+        cur = self.state["plan"][0] if self.state["plan"] else None
+        return {
+            "fran": s["from"].isoformat(), "till": s["to"].isoformat(), "kwh": round(s["kwh"], 2),
+            "nat_kwh": round(s["grid"], 2), "sol_kwh": round(s["sun"], 2), "forlust_kwh": round(s["loss"], 2),
+            "kostnad_kr": round(s["cost"], 2), "kr_per_kwh": round(s["cost"] / s["kwh"], 2),
+            "pagar": bool(cur) and _parse_time(cur["start"]) == s["to"]
+            and cur["grid_charge"] + cur["solar_charge"] >= MIN_SESSION_KWH,
+        }
+
     def _health(self, days: dict) -> dict[str, Any]:
         """Battery wear so far: throughput, equivalent full cycles and share of the warranty used."""
         bp = self.params
@@ -1811,6 +1903,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "control": self._control_summary(),
             "plan": self.state["plan"],
             "history": self.state["hours"],
+            "last_charge": self._charge_status(),
             "current_action": cur["action"] if cur else None,
             "real_soc_pct": self.real_soc_pct(),
             "real_saving_today": self._real_saving(days.get(today.isoformat(), {})),

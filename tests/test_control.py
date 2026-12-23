@@ -1,6 +1,8 @@
 from datetime import timedelta
 from unittest.mock import patch
 
+import pytest
+
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import MockConfigEntry, async_mock_service
 
@@ -202,6 +204,39 @@ async def test_full_mode_load_first_restores_discharge_rate(hass):
     assert ctl.info()["urladdning_pct"] == 0
     await ctl.async_apply(Command(reason="vanlig drift"))
     assert _calls(svc)[f"number.{P}_grid_first_discharge_rate"] == 100
+
+
+@pytest.mark.parametrize("cmd", [Command(), Command(hold_stop_pct=45), Command(discharge_pct=100)])
+async def test_load_first_raises_a_low_charge_rate_last(hass, cmd):
+    """At 1 % (left by a wake-up or the fuse guard) the battery never fell asleep."""
+    rate = f"number.{P}_battery_first_charge_rate"
+    ctl = InverterControl(hass, P, 1, CONTROL_GRID_CHARGE, 10, {})
+    for state, expected in (("1", 10), ("9", 10), ("10", None), ("30", None)):
+        _inverter(hass)
+        hass.states.async_set(rate, state)
+        svc = _services(hass)
+        await ctl.async_apply(cmd)
+        assert _calls(svc).get(rate) == expected
+    assert ctl.steps(cmd)[-1][0] == rate           # after grid charge is off
+
+    # Without the entity everything else is still written, and it is no error
+    hass.states.async_remove(rate)
+    svc = _services(hass)
+    await ctl.async_apply(cmd)
+    assert ctl.error is None and _calls(svc)[f"select.{P}_battery_first_grid_charge"] == "Disabled"
+
+
+async def test_low_charge_rate_is_kept_while_charging_and_raised_on_release(hass):
+    _inverter(hass)
+    rate = f"number.{P}_battery_first_charge_rate"
+    ctl = InverterControl(hass, P, 1, CONTROL_GRID_CHARGE, 10, {})
+    svc = _services(hass)
+    await ctl.async_apply(Command(BATTERY_FIRST, "02:00", "05:00", charge_pct=1, stop_pct=40))
+    assert _calls(svc)[rate] == 1
+    hass.states.async_set(rate, "1")
+    svc = _services(hass)
+    await ctl.async_release()
+    assert _calls(svc)[rate] == 10
 
 
 async def test_sleep_hold_sets_on_grid_stop_after_grid_charge_off(hass):
@@ -409,12 +444,14 @@ async def test_use_wakes_a_sleeping_battery(hass):
     hass.states.async_set(volt, "74.6")
     hass.states.async_set(prio, "Battery first")
     hass.states.async_set(f"switch.{P}_work_mode_slot_1_enabled", "on")
+    hass.states.async_set(f"number.{P}_battery_first_charge_rate", "1")
     hass.states.async_set(f"select.{P}_battery_first_grid_charge", "Enabled")
     svc = _services(hass)
     await coord._async_control()
     calls = _calls(svc)
     assert calls[f"switch.{P}_work_mode_slot_1_enabled"] == "off"
     assert calls[f"select.{P}_battery_first_grid_charge"] == "Disabled"
+    assert calls[f"number.{P}_battery_first_charge_rate"] == 10   # at 1 % it would never fall asleep again
     assert "wake_until" not in coord.state["control"]
 
     # Still asleep after the time is up: give up for this press

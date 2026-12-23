@@ -2,7 +2,7 @@
 
 DOMAIN = "battery_planner"
 NAME = "Batteriplanerare"
-VERSION = "0.21.0"
+VERSION = "0.23.0"
 
 CONF_PRICE_ENTITY = "price_entity"
 CONF_SELL_ENTITY = "sell_entity"
@@ -55,6 +55,7 @@ CONF_CHARGE_FULL_KW = "charge_full_kw"
 CONF_BATT_POWER_ENTITY = "battery_power_entity"
 CONF_SLEEP_HOLD = "sleep_hold"
 CONF_MIN_GRID_GAIN = "min_grid_gain_kr"
+CONF_WAKE_COST = "wake_gain_kr"
 CONF_SAVE_CHEAP = "save_cheap"
 CONF_REAL_WEAR = "real_saving_wear"  # take wear off the real battery's saving
 CONF_FUSE_GUARD = "fuse_guard"                       # who limits the charge rate for the fuse
@@ -97,6 +98,7 @@ DEFAULTS = {
     CONF_CHARGE_FULL_KW: 0.0,
     CONF_SLEEP_HOLD: False,
     CONF_MIN_GRID_GAIN: 0.0,
+    CONF_WAKE_COST: 1.0,
     CONF_SAVE_CHEAP: False,
     CONF_REAL_WEAR: True,
     CONF_FUSE_GUARD: GUARD_OWN,
