@@ -19,6 +19,9 @@ Rules learned on the real inverter:
   them to the reserve.
 - The Grid first discharge rate also limits discharge in Load first, so it goes back to
   100 % when a hold or a sale ends ("hela dygnet").
+- With the charge rate left at 1 % (from waking the battery) the inverter seems to take its own
+  ~60 W from the battery in Load first and never fall asleep. It has slept with 6 % and more, so
+  the rate is raised to MIN_SLEEP_CHARGE_PCT in Load first, where grid charge is off.
 - Only values that differ from the inverter's current state are written.
 """
 
@@ -48,6 +51,7 @@ MIN_GRID_KWH = 0.3      # smaller planned grid charges are rounding noise (0.25 
 HOLD_MIN_KWH = 0.25     # hold only when there is at least this much above the reserve
 LOG_KEEP = 30
 SLEEP_HOLD_MIN_H = 2   # a sleep hold only pays off when the battery is held this long (it falls asleep after ~45 min)
+MIN_SLEEP_CHARGE_PCT = 10   # lowest battery_first_charge_rate to leave behind in Load first, see above
 LOAD_FIRST_DISCHARGE_PCT = 100   # grid_first_discharge_rate also caps discharge in Load first
 
 
@@ -211,6 +215,7 @@ class InverterControl:
                 # Sleep hold: the battery covers the house down to this level, then the inverter
                 # goes to sleep (no idle draw). Safe only with grid charge off, set just above.
                 out.append((self.stop_discharge_ids[1], cmd.hold_stop_pct))
+            out.append((self.charge_rate_id, ("min", MIN_SLEEP_CHARGE_PCT)))
             return out
         if cmd.priority == BATTERY_FIRST:
             out.append((self.stop_charge_id, cmd.stop_pct))
@@ -227,10 +232,12 @@ class InverterControl:
 
     def release_steps(self) -> list[tuple[str, Any]]:
         """Hand the inverter back: the planner's slot off and grid charge off (and the
-        discharge rate back to 100 % if a manual stop set it to 0)."""
+        discharge rate back to 100 % if a manual stop set it to 0, and the charge rate up to a
+        level where the battery can fall asleep)."""
         out = [(self.slot_ids(self.slot)["enabled"], "off"), (self.grid_charge_id, "Disabled")]
         if self.store.get("paused"):
             out.append((self.discharge_rate_id, LOAD_FIRST_DISCHARGE_PCT))
+        out.append((self.charge_rate_id, ("min", MIN_SLEEP_CHARGE_PCT)))
         return out
 
     # ---------- writing ----------
@@ -262,12 +269,15 @@ class InverterControl:
         for eid, value in steps:
             st = self.hass.states.get(eid)
             if st is None or st.state in ("unknown", "unavailable"):
+                if isinstance(value, tuple) and value[0] == "min":
+                    continue   # only helps the battery to sleep; tried again with the next command
                 self.error = f"{eid} saknas eller är otillgänglig"
                 break
             domain = eid.split(".", 1)[0]
             try:
-                if isinstance(value, tuple):          # ("max", limit): lower only
-                    if float(st.state) <= value[1]:
+                if isinstance(value, tuple):          # ("max", limit): lower only, ("min", limit): raise only
+                    now = float(st.state)
+                    if now <= value[1] if value[0] == "max" else now >= value[1]:
                         continue
                     value = value[1]
                 if domain == "number":
