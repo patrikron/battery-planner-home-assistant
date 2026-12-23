@@ -1,7 +1,7 @@
 /* Batteriplanerare – Lovelace-kort
  * Följer med komponenten och laddas automatiskt.
  * type: custom:battery-planner-card            plan, laddnivå, planerad laddning, besparing
- *   show_charging: true   (lista med planerade laddtillfällen)
+ *   show_charging: true   (senaste laddningen och lista med planerade laddtillfällen)
  *   charging_rows: 6
  *   Flikar "Närmaste dygnet", "Imorgon" och "Historik" (vad batteriet gjorde, dag för dag, ca 8 dygn bakåt).
  *   collapsed: true       (allt under raden "Laddar …, används …" fälls ihop bakom "Visa mer")
@@ -17,7 +17,7 @@
  * type: custom:battery-planner-health-card     solprognosens källa och batteriets slitage
  * entity: sensor.batteriplanerare_plan   (valfri, standard)
  */
-const CARD_VERSION = "0.22.1";
+const CARD_VERSION = "0.23.0";
 
 const C = {
   bg: "var(--ha-card-background, var(--card-background-color, #14161b))",
@@ -383,7 +383,7 @@ class BatteryPlannerCard extends HTMLElement {
         ${c.show_inverter && view === "next" ? this._inverter(st.attributes.styrning) : ""}
         ${c.show_controls ? this._controls() : ""}
         ${this._more(view, `
-        ${c.show_charging && view !== "history" ? this._charging(st.attributes.plan || []) : ""}
+        ${c.show_charging && view !== "history" ? this._lastCharge(st.attributes.senaste_laddning) + this._charging(st.attributes.plan || []) : ""}
         ${(car.perioder && car.perioder.length) || (vvb.perioder && vvb.perioder.length) || car.inkopplad === false ? `<div class="loads">
           ${vvb.perioder ? `<div><ha-icon icon="mdi:water-boiler"></ha-icon><span>Varmvatten</span><b>${vvb.perioder.length ? `${spanTxt(vvb.perioder)} · ${vvb.planerat_kwh} kWh` : "inget planerat"}</b></div>` : ""}
           ${car.laddniva !== undefined ? `<div><ha-icon icon="mdi:car-electric"></ha-icon><span>Elbil</span><b>${car.inkopplad === false ? "inte inkopplad" : car.perioder && car.perioder.length ? `${spanTxt(car.perioder)} · ${car.planerat_kwh} kWh` : "fulladdad"}</b></div>` : ""}
@@ -582,6 +582,28 @@ class BatteryPlannerCard extends HTMLElement {
         <span>${open ? "Visa mindre" : "Visa mer"}</span><ha-icon icon="mdi:chevron-${open ? "up" : "down"}"></ha-icon>
       </button>
       ${open ? `<div class="morebody">${html}</div>` : ""}`;
+  }
+
+  /** The latest charging session and what it cost, above the planned ones. */
+  _lastCharge(s) {
+    if (!s) return "";
+    const num = (v, d) => v.toLocaleString("sv-SE", { minimumFractionDigits: d, maximumFractionDigits: d });
+    const kwh = (v) => v.toLocaleString("sv-SE", { maximumFractionDigits: 1 });
+    const now = new Date(), from = new Date(s.fran), to = new Date(s.till);
+    const day = sameDay(from, new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1)) ? "Igår" : dayLabel(from, now);
+    const both = s.nat_kwh > 0.05 && s.sol_kwh > 0.05;
+    const src = (s.nat_kwh > 0.05 ? `<span class="src grid" title="Från nätet">nät${both ? " " + kwh(s.nat_kwh) : ""}</span>` : "")
+      + (s.sol_kwh > 0.05 ? `<span class="src sun" title="Från solöverskott">sol${both ? " " + kwh(s.sol_kwh) : ""}</span>` : "");
+    const loss = s.forlust_kwh > 0.05 ? ` · ${kwh(s.forlust_kwh)} kWh förlust ingår` : "";
+    return `<div class="charging last" title="Köpt el gånger timmens elpris. El från solen räknas som 0 kr.">
+      <div class="sub">Senaste laddningen${s.pagar ? " (pågår, hittills)" : ""}</div>
+      <div class="crow">
+        <span class="when"><span class="day">${day}</span>${hh(from)}–${hh(to)}</span>
+        <span class="amt"><b>${kwh(s.kwh)} kWh</b>${src}</span>
+        <span class="cost">${num(s.kostnad_kr, s.kostnad_kr < 100 ? 1 : 0)} kr</span>
+      </div>
+      <div class="ctot">${num(s.kr_per_kwh, 2)} kr per kWh i batteriet${loss}</div>
+    </div>`;
   }
 
   _charging(plan) {
@@ -957,6 +979,7 @@ class BatteryPlannerCard extends HTMLElement {
       .src { font-size:0.8em; padding:1px 7px; border-radius:9px; background:rgba(127,127,127,0.15); color:${C.muted}; }
       .src.sun { background:rgba(245,165,36,0.15); color:${C.amber}; }
       .crow .price, .crow .after { color:${C.muted}; font-size:0.9em; text-align:right; }
+      .crow .cost { font-weight:600; text-align:right; }
       .ctot { font-size:0.8em; color:${C.muted}; margin-top:4px; }
       .loads { display:flex; flex-direction:column; gap:6px; margin-top:8px; font-size:0.9em; }
       .loads div { display:flex; align-items:center; gap:8px; }
@@ -968,6 +991,8 @@ class BatteryPlannerCard extends HTMLElement {
       .foot b { color:${C.text}; font-weight:600; }
       .empty { padding:24px; text-align:center; color:${C.muted}; }
       @media (max-width: 420px) { .stats { grid-template-columns:56px 1fr 1fr; } .stats .kv:last-child { display:none; } .crow { grid-template-columns:1fr auto; } .crow .price { display:none; } }
+      .last .crow { grid-template-columns:auto 1fr auto; }
+      .last { margin-bottom:14px; }
     `;
   }
 }

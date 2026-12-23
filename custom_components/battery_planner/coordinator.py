@@ -63,6 +63,7 @@ def _hour(t: datetime) -> datetime:
 
 
 SUN_W = 5.0          # mean solar power that counts as an hour with solar production
+MIN_SESSION_KWH = 0.3  # an hour that charges less is not part of a charging session
 HOURS_KEEP = 24 * 8  # hours of booked history shown in the card
 
 
@@ -228,6 +229,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.state.setdefault("correction", {})       # "hour" -> factor
         self.state.setdefault("errors", [])           # [ [iso, forecast, actual], ... ]
         self.state.setdefault("plan", [])             # stored plan rows
+        self.state.setdefault("unbooked", [])         # rows of past hours that still wait for statistics
         self.state.setdefault("last_hour", None)      # iso of last booked hour
         self.state.setdefault("days", {})             # "YYYY-MM-DD" -> scenario costs, forecast vs actual
         self.state.setdefault("pv_pairs", [])         # [ [iso, raw forecast, actual], ... ]
@@ -1277,6 +1279,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         bp = self.params
         self._book_finished_hours(hist, prices, sells, bp)
+        self._charged = self._last_charge(hist)
 
         now_h = _hour(dt_util.now())
         horizon = sorted(t for t in prices if t >= now_h)[:36]
@@ -1477,6 +1480,14 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                              total_cost_without=first.cost_without + rest.total_cost_without)
         if days and not by_hand:
             self._note_use_day(now_h.date(), result, bp)
+        # Hours of the old plan that are not booked yet (at midnight the statistics for the hour
+        # from 23 are not there on the first run) keep their row, with the price
+        rows = {r["start"]: r for r in self.state["unbooked"] + self.state["plan"]}
+        booked = _parse_time(self.state["last_hour"])
+        self.state["unbooked"] = [
+            r for r in rows.values()
+            if (t := _parse_time(r["start"])) < now_h and (booked is None or t > booked)
+        ][-48:]
         self.state["plan"] = [
             {
                 "start": t.isoformat(), "price": round(p, 3), "sell": round(se, 3), "load": round(l, 2), "base": round(bs, 2),
@@ -1688,7 +1699,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Apply the stored plan to every finished hour that has real measurements."""
         last = _parse_time(self.state["last_hour"]) if self.state["last_hour"] else None
         now_h = _hour(dt_util.now())
-        plan = {r["start"]: r for r in self.state["plan"]}
+        plan = {r["start"]: r for r in self.state["unbooked"] + self.state["plan"]}
         todo = sorted(t for t in hist if t < now_h and (last is None or t > last) and t >= now_h - timedelta(hours=48))
         if last is None:  # first run: start booking from now on
             self.state["last_hour"] = (now_h - timedelta(hours=1)).isoformat()
@@ -1776,6 +1787,57 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.state["savings"] = {k: self.state["savings"][k] for k in keep}
         self.state["days"] = {k: self.state["days"][k] for k in sorted(self.state["days"])[-400:]}
 
+    def _last_charge(self, hist) -> dict[str, Any] | None:
+        """The latest charging session among the booked hours, and what it cost.
+
+        With a real battery it is the measured energy, otherwise the virtual battery's. Energy
+        from the grid costs the hour's price, solar energy nothing. Without sun the measured
+        conversion loss is bought too, so it belongs to the cost of the charge.
+        """
+        real = bool(self._opt(CONF_BATT_IN_ENTITY))
+        session: dict[str, Any] | None = None
+        for h in reversed(self.state["hours"]):
+            t = _parse_time(h["start"])
+            if session and t != session["from"] - timedelta(hours=1):
+                break
+            loss = 0.0
+            if real:
+                row = hist.get(t) or {}
+                kwh = max(0.0, row.get("b_in", 0.0))
+                # Charged from what the sun gave beyond the house, as in without_battery()
+                over = (row.get("exp_raw", 0.0) + kwh - row.get("imp_raw", 0.0) - row.get("b_out", 0.0)) if kwh else 0.0
+                sun = min(kwh, max(0.0, over))
+                if not row.get("sun"):
+                    loss = row.get("own_kwh") or 0.0
+            else:
+                kwh, sun = h["grid_charge"] + h["solar_charge"], h["solar_charge"]
+            if kwh < MIN_SESSION_KWH:   # a trickle that keeps the level is no charging session
+                if session:
+                    break
+                continue
+            if session is None:
+                session = {"from": t, "to": t + timedelta(hours=1), "kwh": 0.0, "grid": 0.0, "sun": 0.0,
+                           "loss": 0.0, "cost": 0.0}
+            session["from"] = t
+            for key, val in (("kwh", kwh), ("grid", kwh - sun), ("sun", sun), ("loss", loss),
+                             ("cost", (kwh - sun + loss) * h["price"])):
+                session[key] += val
+        return session
+
+    def _charge_status(self) -> dict[str, Any] | None:
+        """The latest charging session for the card. It goes on if the plan charges this hour too."""
+        s = getattr(self, "_charged", None)
+        if not s:
+            return None
+        cur = self.state["plan"][0] if self.state["plan"] else None
+        return {
+            "fran": s["from"].isoformat(), "till": s["to"].isoformat(), "kwh": round(s["kwh"], 2),
+            "nat_kwh": round(s["grid"], 2), "sol_kwh": round(s["sun"], 2), "forlust_kwh": round(s["loss"], 2),
+            "kostnad_kr": round(s["cost"], 2), "kr_per_kwh": round(s["cost"] / s["kwh"], 2),
+            "pagar": bool(cur) and _parse_time(cur["start"]) == s["to"]
+            and cur["grid_charge"] + cur["solar_charge"] >= MIN_SESSION_KWH,
+        }
+
     def _health(self, days: dict) -> dict[str, Any]:
         """Battery wear so far: throughput, equivalent full cycles and share of the warranty used."""
         bp = self.params
@@ -1841,6 +1903,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "control": self._control_summary(),
             "plan": self.state["plan"],
             "history": self.state["hours"],
+            "last_charge": self._charge_status(),
             "current_action": cur["action"] if cur else None,
             "real_soc_pct": self.real_soc_pct(),
             "real_saving_today": self._real_saving(days.get(today.isoformat(), {})),
