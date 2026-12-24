@@ -580,6 +580,46 @@ async def test_charges_the_battery_while_the_car_pauses(hass):
     assert coord._fill_while_car_pauses(Command()).priority == LOAD_FIRST
 
 
+async def test_hold_after_charging_while_the_car_pauses_uses_the_new_level(hass):
+    """The battery charged in the car's room during a hold: the next hold keeps that energy too."""
+    entry, svc = await _setup(hass, CONTROL_GRID_CHARGE)
+    hass.states.async_set("sensor.car_e", "100.0")
+    hass.states.async_set("sensor.soc", "60")
+    hass.config_entries.async_update_entry(entry, options={
+        **entry.data, "save_cheap": True, "capacity_kwh": 30, "min_soc_pct": 10, "soc_entity": "sensor.soc",
+        "car_energy_entity": "sensor.car_e", "phase_current_entities": ["sensor.l1", "sensor.l2", "sensor.l3"]})
+    await hass.async_block_till_done()
+    coord = hass.data[DOMAIN][entry.entry_id]
+    svc = _services(hass)
+    hass.states.async_set(f"sensor.{P}_battery_voltage", "74.6")
+    now_h = dt_util.now().replace(minute=0, second=0, microsecond=0)
+    row = {"grid_charge": 0.0, "solar_charge": 0.0, "to_load": 0.0, "to_grid": 0.0, "load": 1.0,
+           "soc_end": 18.0, "action": "idle"}
+    coord.state["plan"] = [{**row, "start": now_h.isoformat(), "price": 1.0},
+                           {**row, "start": (now_h + timedelta(hours=1)).isoformat(), "price": 1.0},
+                           {**row, "start": (now_h + timedelta(hours=2)).isoformat(), "price": 1.5,
+                            "action": "charge", "grid_charge": 6.0}]
+    coord._car_info = {"perioder": [{"start": now_h.isoformat(), "end": (now_h + timedelta(hours=1)).isoformat(),
+                                     "kwh": 8.0}]}
+    on_grid = f"number.{P}_grid_first_stop_discharge_on_grid"
+
+    coord.guard.room_kw = 0.5                       # no room yet: hold at 60 - 1
+    await coord._async_control()
+    assert coord._command.hold_stop_pct == 59
+    coord.guard.room_kw = 7.0                       # the car pauses: the battery takes the room
+    await coord._async_control()
+    assert coord._command.reason == "laddar medan bilen pausar"
+    hass.states.async_set("sensor.soc", "63")
+    coord.guard.room_kw = 0.5                       # the car is back, same block as before
+    await coord._async_control()
+    await hass.async_block_till_done()
+    assert coord._command.hold_stop_pct == 62
+    assert _calls(svc)[on_grid] == 62
+    hass.states.async_set("sensor.soc", "62")
+    await coord._async_control()
+    assert coord._command.hold_stop_pct == 62       # still fixed for the block
+
+
 async def test_keeps_the_last_state_of_charge_while_the_battery_sleeps(hass):
     """In deep sleep the state of charge is unknown, but it does not change: keep the last one."""
     entry, _svc = await _setup(hass, CONTROL_GRID_CHARGE)

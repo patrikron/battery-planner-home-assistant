@@ -773,6 +773,10 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             cmd = self._fill_while_car_pauses(cmd)
         self._command = cmd
         if cmd.priority == BATTERY_FIRST:
+            # The battery may charge here during a block the plan holds (the car's room): the next
+            # hold starts from the new state of charge, not from the level before the charge
+            self.state.pop("save_hold", None)
+            self.state.pop("sleep_hold", None)
             cmd = replace(cmd, charge_pct=self._charge_pct(cmd))  # self._command keeps the plan's rate
             self._pushed_pct = cmd.charge_pct
         await self.control.async_apply(cmd)
