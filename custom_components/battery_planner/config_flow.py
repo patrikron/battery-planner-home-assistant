@@ -10,7 +10,7 @@ from homeassistant.core import callback
 from homeassistant.helpers import selector
 
 from .const import (
-    CONF_ALLOW_EXPORT, CONF_CAPACITY, CONF_EFFICIENCY, CONF_EXPORT_ENTITY, CONF_FIRE_ENTITY, CONF_IDLE_W, CONF_MIN_GRID_GAIN, CONF_WAKE_COST, CONF_SAVE_CHEAP, CONF_REAL_WEAR,
+    CONF_AHEAD_KR, CONF_ALLOW_EXPORT, CONF_CAPACITY, CONF_EFFICIENCY, CONF_EXPORT_ENTITY, CONF_FIRE_ENTITY, CONF_IDLE_W, CONF_MIN_GRID_GAIN, CONF_WAKE_COST, CONF_SAVE_CHEAP, CONF_REAL_WEAR,
     CONF_FIRE_THRESHOLD, CONF_FUSE_A, CONF_HEATING_ENTITIES, CONF_OUTDOOR_ENTITY, CONF_WEATHER_ENTITY,
     CONF_CAR_CAPACITY, CONF_CAR_ENERGY_ENTITY, CONF_CAR_PLUG_ENTITY, CONF_CAR_POWER, CONF_CAR_READY_BY,
     CONF_CAR_SOC_ENTITY, CONF_CAR_TARGET_ENTITY, CONF_CAR_TARGET_PCT, CONF_VVB_ENERGY_ENTITY, CONF_VVB_PLAN_ENTITY,
@@ -74,6 +74,7 @@ def _schema(d: dict[str, Any]) -> vol.Schema:
         vol.Required(CONF_WEAR_COST, default=g(CONF_WEAR_COST)): _num(0, 1, 0.01, "kr/kWh"),
         vol.Required(CONF_MIN_GRID_GAIN, default=g(CONF_MIN_GRID_GAIN)): _num(0, 100, 0.5, "kr"),
         vol.Required(CONF_WAKE_COST, default=g(CONF_WAKE_COST)): _num(0, 20, 0.1, "kr"),
+        vol.Required(CONF_AHEAD_KR, default=g(CONF_AHEAD_KR)): _num(0, 2, 0.01, "kr/kWh"),
         vol.Required(CONF_SAVE_CHEAP, default=g(CONF_SAVE_CHEAP)): selector.BooleanSelector(),
         vol.Required(CONF_REAL_WEAR, default=g(CONF_REAL_WEAR)): selector.BooleanSelector(),
         vol.Required(CONF_BATTERY_PRICE, default=g(CONF_BATTERY_PRICE)): _num(0, 500000, 100, "kr"),

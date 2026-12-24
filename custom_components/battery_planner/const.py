@@ -2,7 +2,7 @@
 
 DOMAIN = "battery_planner"
 NAME = "Batteriplanerare"
-VERSION = "0.23.0"
+VERSION = "0.24.0"
 
 CONF_PRICE_ENTITY = "price_entity"
 CONF_SELL_ENTITY = "sell_entity"
@@ -56,6 +56,7 @@ CONF_BATT_POWER_ENTITY = "battery_power_entity"
 CONF_SLEEP_HOLD = "sleep_hold"
 CONF_MIN_GRID_GAIN = "min_grid_gain_kr"
 CONF_WAKE_COST = "wake_gain_kr"
+CONF_AHEAD_KR = "charge_ahead_kr"
 CONF_SAVE_CHEAP = "save_cheap"
 CONF_REAL_WEAR = "real_saving_wear"  # take wear off the real battery's saving
 CONF_FUSE_GUARD = "fuse_guard"                       # who limits the charge rate for the fuse
@@ -99,6 +100,7 @@ DEFAULTS = {
     CONF_SLEEP_HOLD: False,
     CONF_MIN_GRID_GAIN: 0.0,
     CONF_WAKE_COST: 1.0,
+    CONF_AHEAD_KR: 0.2,
     CONF_SAVE_CHEAP: False,
     CONF_REAL_WEAR: True,
     CONF_FUSE_GUARD: GUARD_OWN,
@@ -112,8 +114,9 @@ HIGH_SOC = 0.8           # above this the planner prefers to charge late
 HOLD_COST = 0.002        # kr per kWh and hour kept above HIGH_SOC (tie-breaker only)
 SPARE_OFF_HOURS = 0.5    # "Element får köra" stays on until the spare covers less than this many hours
 GUARD_HOLD_S = 45        # a phase must be over the target this long before the limit goes down
-GUARD_RECOVER_S = 180    # and have room this long before it goes up again
-GUARD_STEP_PCT = 10      # charge limit steps
+GUARD_RECOVER_S = 60     # and have room this long before it goes up again
+GUARD_STEP_PCT = 2       # charge limit steps
+GUARD_MIN_RAISE_PCT = 6  # smaller raises are not worth a write to the inverter
 PHASE_STALE_S = 90       # phase sensors silent this long count as stopped
 PHASE_CHECK_S = 30       # how often to check for that
 BALANCER_STALE_S = 60    # the balancer's allocation silent this long: fall back to the own guard

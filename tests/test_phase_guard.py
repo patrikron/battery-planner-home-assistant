@@ -54,6 +54,27 @@ def test_short_peak_is_ignored_long_peak_lowers_limit_and_it_recovers():
     assert g.day["forlorad_kwh"] > 0 and g.day["begransad_min"] > 0
 
 
+def test_starts_from_the_room_there_is_and_raises_to_the_least_room_seen():
+    g = PhaseGuard(16, 1.0, 10.0, step_pct=2, hold_s=45, recover_s=60, min_raise_pct=6)
+    g.update(T0, [3.0, 9.0, 3.0], planned_kw=0.0, charging_kw=0.0)            # 6 A free -> 4.14 kW
+    assert g.limit_pct == 100
+    g.ease_in(10.0)                                                           # told to charge with 10 kW
+    assert g.limit_pct == 40                                                  # at once, not after hold_s
+    assert not g.limiting                                                     # the plan itself wanted nothing
+    # A little more room is not worth a write
+    for s in range(10, 200, 10):
+        g.update(T0 + timedelta(seconds=s), [3.0, 8.7, 3.0], 0.0, charging_kw=10.0)
+    assert g.limit_pct == 40
+    # More room for 60 s: up to the least room seen in that time (5 A in between -> 6.9 kW)
+    for s, a in ((200, 3.0), (220, 5.0), (240, 3.0)):
+        assert not g.update(T0 + timedelta(seconds=s), [3.0, a, 3.0], 0.0, charging_kw=10.0)
+    assert g.update(T0 + timedelta(seconds=260), [3.0, 3.0, 3.0], 0.0, charging_kw=10.0)
+    assert g.limit_pct == 68
+    # Told to charge less: the limit follows the room only, no new clamp
+    g.ease_in(4.0)
+    assert g.limit_pct == 68
+
+
 def test_nothing_planned_means_no_limiting():
     g = PhaseGuard(16, 1.0, 10.0)
     for s in range(0, 600, 30):

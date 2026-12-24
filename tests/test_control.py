@@ -580,6 +580,172 @@ async def test_charges_the_battery_while_the_car_pauses(hass):
     assert coord._fill_while_car_pauses(Command()).priority == LOAD_FIRST
 
 
+async def test_charges_ahead_while_the_phases_have_room(hass):
+    from homeassistant.helpers import entity_registry as er
+    entry, svc = await _setup(hass, CONTROL_GRID_CHARGE)
+    hass.states.async_set("sensor.soc", "30")
+    hass.config_entries.async_update_entry(entry, options={
+        **entry.data, "capacity_kwh": 30, "min_soc_pct": 10, "max_charge_kw": 10, "charge_full_kw": 14.5,
+        "roundtrip_efficiency_pct": 100, "soc_entity": "sensor.soc",
+        "phase_current_entities": ["sensor.l1", "sensor.l2", "sensor.l3"]})
+    await hass.async_block_till_done()
+    coord = hass.data[DOMAIN][entry.entry_id]
+    svc = _services(hass)
+    now_h = dt_util.now().replace(minute=0, second=0, microsecond=0)
+
+    def row(k, price, grid, to_load=0.0, soc_end=12.0):
+        return {"start": (now_h + timedelta(hours=k)).isoformat(), "price": price, "grid_charge": grid,
+                "solar_charge": 0.0, "to_load": to_load, "to_grid": 0.0, "load": 1.0, "soc_end": soc_end,
+                "action": "charge" if grid else "idle"}
+
+    # Now 1.37: the hours at 1.27 and 1.17 are within 20 öre, 1.10 is not, and after a discharge nothing counts
+    coord.state["plan"] = [row(0, 1.37, 3.0), row(1, 1.27, 6.0, soc_end=18), row(2, 1.17, 3.0, soc_end=21),
+                           row(3, 1.10, 3.0, soc_end=24), row(4, 2.5, 0.0, to_load=5.0, soc_end=19),
+                           row(5, 1.9, 3.0, soc_end=22)]
+    coord.guard.room_kw = 7.0
+    await coord._async_control()
+    await hass.async_block_till_done()
+    cmd = coord._command
+    assert cmd.priority == BATTERY_FIRST and cmd.charge_kw == 10 and cmd.plan_kw == 3.0
+    assert cmd.stop_pct == 70                   # the hour's 40 % + 9 of 30 kWh
+    rate = f"number.{P}_battery_first_charge_rate"
+    assert _calls(svc)[rate] == 48              # 7 kW of 14.5: the room from the start, not 10 kW
+    assert coord.charge_request()["kw"] == 3.0
+    assert coord._guard_summary()["begransar"] is False    # the plan's 3 kW fits
+
+    # The phase balancer holds a heater back: only the plan's power, until the heater is let go
+    pb = MockConfigEntry(domain="phase_balancer", data={})
+    pb.add_to_hass(hass)
+    held = er.async_get(hass).async_get_or_create("binary_sensor", "phase_balancer", "x_begransad", config_entry=pb)
+    hass.states.async_set(held.entity_id, "on", {"lastbalanserad": True})
+    assert coord._charge_pct(cmd) == 20         # 3 of 14.5 kW
+    hass.states.async_set(held.entity_id, "off", {"lastbalanserad": False})
+    assert coord._charge_pct(cmd) == 48
+
+    # A grid service has just turned on: leave room for the car to start
+    hass.states.async_set("binary_sensor.reward", "on")
+    real = coord._opt
+    with patch.object(coord, "_opt", side_effect=lambda k: "binary_sensor.reward" if k == "grid_reward_entity" else real(k)):
+        assert coord._charge_pct(cmd) == 20
+        with patch("custom_components.battery_planner.coordinator.dt_util.utcnow",
+                   return_value=dt_util.utcnow() + timedelta(minutes=4)):
+            assert coord._charge_pct(cmd) == 48
+
+    # Off with 0
+    plain = Command(BATTERY_FIRST, "00:00", "01:00", charge_pct=21, stop_pct=40, charge_kw=3.0, reason="laddar")
+    assert coord._charge_ahead(plain).plan_kw == 3.0
+    hass.config_entries.async_update_entry(entry, options={**entry.options, "charge_ahead_kr": 0})
+    await hass.async_block_till_done()
+    coord = hass.data[DOMAIN][entry.entry_id]
+    coord.guard.room_kw = 7.0
+    assert coord._charge_ahead(plain) == plain
+
+
+async def test_starts_before_and_goes_on_after_the_planned_charge(hass):
+    entry, svc = await _setup(hass, CONTROL_GRID_CHARGE)
+    hass.states.async_set("sensor.soc", "30")
+    hass.config_entries.async_update_entry(entry, options={
+        **entry.data, "capacity_kwh": 30, "min_soc_pct": 10, "max_charge_kw": 10, "charge_full_kw": 14.5,
+        "roundtrip_efficiency_pct": 100, "wear_cost": 0.15, "soc_entity": "sensor.soc",
+        "phase_current_entities": ["sensor.l1", "sensor.l2", "sensor.l3"]})
+    await hass.async_block_till_done()
+    coord = hass.data[DOMAIN][entry.entry_id]
+    _services(hass)
+    now_h = dt_util.now().replace(minute=0, second=0, microsecond=0)
+
+    def row(k, price, grid=0.0, to_load=0.0, soc_end=9.0):
+        return {"start": (now_h + timedelta(hours=k)).isoformat(), "price": price, "grid_charge": grid,
+                "solar_charge": 0.0, "to_load": to_load, "to_grid": 0.0, "load": 1.0, "soc_end": soc_end,
+                "action": "charge" if grid else "idle"}
+
+    async def command(plan, room=5.0):
+        coord.state["plan"] = plan
+        coord.guard.room_kw = room
+        await coord._async_control()
+        await hass.async_block_till_done()
+        return coord._command
+
+    night = [row(0, 1.45), row(1, 1.35, 6.0, soc_end=15), row(2, 1.20, 6.0, soc_end=21), row(3, 2.6, to_load=3.0)]
+    # Too little room to start
+    assert (await command(night, room=0.5)).priority == LOAD_FIRST
+    # 10 öre dearer than the next hour: start now, but only with what that hour would buy (1.20 is too far off)
+    cmd = await command(night)
+    assert cmd.priority == BATTERY_FIRST and cmd.reason.startswith("börjar ladda tidigare")
+    assert cmd.stop_pct == 50 and cmd.charge_kw == 10 and cmd.plan_kw == 0.0
+    # Once it runs, a full phase only lowers the rate
+    assert (await command(night, room=0.2)).priority == BATTERY_FIRST
+    # More than 20 öre dearer, or the charge is too far away: wait
+    assert (await command([row(0, 1.70), *night[1:]])).priority == LOAD_FIRST
+    far = [row(0, 1.45), *(row(k, 1.5) for k in range(1, 5)), row(5, 1.35, 6.0, soc_end=15)]
+    assert (await command(far)).priority == LOAD_FIRST
+    # The plan uses the battery first: that energy cannot be bought ahead
+    assert (await command([row(0, 1.45), row(1, 1.4, to_load=2.0), row(2, 1.35, 6.0)])).priority == LOAD_FIRST
+
+    # The planned charge: remembers how full and at what price
+    coord.state.pop("charge_goal", None)
+    await command([row(0, 1.30, 9.0, soc_end=18), row(1, 2.6, to_load=3.0)])
+    assert coord.state["charge_goal"]["pct"] == 60 and coord.state["charge_goal"]["price"] == 1.30
+    # Its hours are over and the battery only got to 45 %: go on when it is not much dearer
+    hass.states.async_set("sensor.soc", "45")
+    cmd = await command([row(0, 1.45), row(1, 2.6, to_load=3.0)])
+    assert cmd.priority == BATTERY_FIRST and cmd.reason.startswith("laddar vidare") and cmd.stop_pct == 60
+    assert (await command([row(0, 1.55), row(1, 2.6, to_load=3.0)])).priority == LOAD_FIRST   # too dear
+    assert (await command([row(0, 1.45), row(1, 1.55, to_load=3.0)])).priority == LOAD_FIRST  # no dearer hour to use it in
+    # The minute check starts it again without a new plan, and stops when the level is reached
+    coord.state["plan"] = [row(0, 1.45), row(1, 2.6, to_load=3.0)]
+    coord.guard.room_kw = 5.0
+    await coord._check_fill()
+    assert coord._command.reason.startswith("laddar vidare")
+    hass.states.async_set("sensor.soc", "60")
+    coord.guard.room_kw = 5.0
+    await coord._check_fill()
+    assert coord._command.priority == LOAD_FIRST
+    # The plan uses the battery: the old level is forgotten
+    hass.states.async_set("sensor.soc", "45")
+    await command([row(0, 2.6, to_load=3.0), row(1, 2.7, to_load=3.0)])
+    assert "charge_goal" not in coord.state
+
+
+async def test_hold_after_charging_while_the_car_pauses_uses_the_new_level(hass):
+    """The battery charged in the car's room during a hold: the next hold keeps that energy too."""
+    entry, svc = await _setup(hass, CONTROL_GRID_CHARGE)
+    hass.states.async_set("sensor.car_e", "100.0")
+    hass.states.async_set("sensor.soc", "60")
+    hass.config_entries.async_update_entry(entry, options={
+        **entry.data, "save_cheap": True, "capacity_kwh": 30, "min_soc_pct": 10, "soc_entity": "sensor.soc",
+        "car_energy_entity": "sensor.car_e", "phase_current_entities": ["sensor.l1", "sensor.l2", "sensor.l3"]})
+    await hass.async_block_till_done()
+    coord = hass.data[DOMAIN][entry.entry_id]
+    svc = _services(hass)
+    hass.states.async_set(f"sensor.{P}_battery_voltage", "74.6")
+    now_h = dt_util.now().replace(minute=0, second=0, microsecond=0)
+    row = {"grid_charge": 0.0, "solar_charge": 0.0, "to_load": 0.0, "to_grid": 0.0, "load": 1.0,
+           "soc_end": 18.0, "action": "idle"}
+    coord.state["plan"] = [{**row, "start": now_h.isoformat(), "price": 1.0},
+                           {**row, "start": (now_h + timedelta(hours=1)).isoformat(), "price": 1.0},
+                           {**row, "start": (now_h + timedelta(hours=2)).isoformat(), "price": 1.5,
+                            "action": "charge", "grid_charge": 6.0}]
+    coord._car_info = {"perioder": [{"start": now_h.isoformat(), "end": (now_h + timedelta(hours=1)).isoformat(),
+                                     "kwh": 8.0}]}
+    on_grid = f"number.{P}_grid_first_stop_discharge_on_grid"
+
+    coord.guard.room_kw = 0.5                       # no room yet: hold at 60 - 1
+    await coord._async_control()
+    assert coord._command.hold_stop_pct == 59
+    coord.guard.room_kw = 7.0                       # the car pauses: the battery takes the room
+    await coord._async_control()
+    assert coord._command.reason == "laddar medan bilen pausar"
+    hass.states.async_set("sensor.soc", "63")
+    coord.guard.room_kw = 0.5                       # the car is back, same block as before
+    await coord._async_control()
+    await hass.async_block_till_done()
+    assert coord._command.hold_stop_pct == 62
+    assert _calls(svc)[on_grid] == 62
+    hass.states.async_set("sensor.soc", "62")
+    await coord._async_control()
+    assert coord._command.hold_stop_pct == 62       # still fixed for the block
+
+
 async def test_keeps_the_last_state_of_charge_while_the_battery_sleeps(hass):
     """In deep sleep the state of charge is unknown, but it does not change: keep the last one."""
     entry, _svc = await _setup(hass, CONTROL_GRID_CHARGE)
