@@ -8,8 +8,9 @@ phases, so grid charging is limited by the most loaded phase, not by the total.
 - ``PhaseGuard`` follows the phase currents in real time and says which charge limit the
   battery should have right now. Short peaks (a radiator switching on) are tolerated: the
   limit only goes down after a phase has been over the target for ``hold_s`` seconds, and
-  only goes back up after ``recover_s`` seconds with room to spare. That keeps the number
-  of writes to the inverter low.
+  only goes back up after ``recover_s`` seconds with room to spare, to the least room seen in
+  that time and by at least ``min_raise_pct``. That keeps the number of writes to the inverter
+  low.
 """
 
 from __future__ import annotations
@@ -64,16 +65,20 @@ class PhaseGuard:
     """Charge limit (% of max charge power) that keeps every phase under the fuse."""
 
     def __init__(self, fuse_a: float, margin_a: float, max_charge_kw: float,
-                 step_pct: int = 10, hold_s: float = 45, recover_s: float = 180) -> None:
+                 step_pct: int = 10, hold_s: float = 45, recover_s: float = 180,
+                 min_raise_pct: int = 0) -> None:
         self.fuse_a, self.margin_a = fuse_a, margin_a
         self.max_kw = max(0.1, max_charge_kw)
         self.step, self.hold_s, self.recover_s = step_pct, hold_s, recover_s
+        self.min_raise = max(step_pct, min_raise_pct)
         self.limit_pct = 100
         self.room_kw: float | None = None
-        self.planned_kw = 0.0
+        self.planned_kw = 0.0                 # what the plan wants (statistics)
+        self.charging_kw = 0.0                # what the battery is told to charge with (before the limit)
         self.currents: list[float] = []
         self._over_since: datetime | None = None
         self._free_since: datetime | None = None
+        self._free_pct = 100                  # least room since _free_since
         self._last: datetime | None = None
         self.changes = 0                      # limit changes since start (= writes to the inverter)
         self.day: dict[str, Any] = {}         # today's statistics, see _new_day()
@@ -99,8 +104,17 @@ class PhaseGuard:
                 "minsta_utrymme_kw": None}
 
     # ---------- main ----------
-    def update(self, now: datetime, currents: list[float], planned_kw: float, battery_kw: float = 0.0) -> bool:
-        """Feed a new measurement. Returns True when the limit changed."""
+    def ease_in(self, charging_kw: float) -> None:
+        """The battery is about to charge with ``charging_kw``. When that is more than before, start
+        from the room there is now instead of overloading a phase for ``hold_s`` first."""
+        if charging_kw > self.charging_kw + 0.05 and self.room_kw is not None and charging_kw > self.room_kw:
+            self.limit_pct = min(self.limit_pct, self._fit_pct(self.room_kw))
+        self.charging_kw = max(0.0, charging_kw)
+
+    def update(self, now: datetime, currents: list[float], planned_kw: float, battery_kw: float = 0.0,
+               charging_kw: float | None = None) -> bool:
+        """Feed a new measurement. Returns True when the limit changed. ``charging_kw``: what the
+        battery is told to charge with when that is not the plan's power (None = the plan's)."""
         key = now.date().isoformat()
         if key != self._day_key:
             self._day_key, self.day = key, self._new_day()
@@ -123,7 +137,11 @@ class PhaseGuard:
             self.day["minsta_utrymme_kw"] = round(room, 2)
 
         old = self.limit_pct
-        charging = min(self.planned_kw, self.limit_kw)
+        if charging_kw is None:
+            self.charging_kw = self.planned_kw
+        else:
+            self.ease_in(charging_kw)
+        charging = min(self.charging_kw, self.limit_kw)
         if charging > room + 1e-6:
             self._free_since = None
             self._over_since = self._over_since or now
@@ -132,10 +150,13 @@ class PhaseGuard:
                 self._over_since = None
         else:
             self._over_since = None
-            if self.limit_pct < 100 and self._fit_pct(room) > self.limit_pct:
-                self._free_since = self._free_since or now
+            fit = self._fit_pct(room)
+            if self.limit_pct < 100 and fit >= min(100, self.limit_pct + self.min_raise):
+                if self._free_since is None:
+                    self._free_since, self._free_pct = now, fit
+                self._free_pct = min(self._free_pct, fit)
                 if (now - self._free_since).total_seconds() >= self.recover_s:
-                    self.limit_pct = self._fit_pct(room)
+                    self.limit_pct = self._free_pct
                     self._free_since = None
             else:
                 self._free_since = None

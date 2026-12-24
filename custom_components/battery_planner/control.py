@@ -63,7 +63,8 @@ class Command:
     charge_pct: int | None = None       # battery first charge rate
     stop_pct: int | None = None         # battery first stop charge
     discharge_pct: int | None = None    # grid first discharge rate
-    charge_kw: float = 0.0              # planned charge power (before the fuse guard)
+    charge_kw: float = 0.0              # charge power (before the fuse guard)
+    plan_kw: float | None = None        # the plan's power, when charge_kw is raised to charge ahead
     hold_stop_pct: int | None = None    # sleep hold: Load first with the on-grid stop level here
     reason: str = ""
 
