@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
+from homeassistant.util import dt as dt_util
+
 
 def vvb_schedule(periods: list[dict] | None, horizon: list[datetime]) -> list[float]:
     """Spread the water heater planner's periods [{s, e, kwh}] (ms timestamps) over the horizon hours."""
@@ -23,6 +25,35 @@ def vvb_schedule(periods: list[dict] | None, horizon: list[datetime]) -> list[fl
             if b > a:
                 out[i] += kwh * (b - a).total_seconds() / total
     return out
+
+
+def read_schedule(raw) -> list[dict] | None:
+    """The charging another app has planned, from its sensor's `perioder` [{start, end, kwh}].
+    None when the attribute is missing (then plan the car here); an empty list = nothing planned."""
+    if not isinstance(raw, (list, tuple)):
+        return None
+    out = []
+    for p in raw:
+        try:
+            s, e, kwh = (_local(p["start"]), _local(p["end"]), float(p["kwh"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if s is not None and e is not None and e > s and kwh > 0:
+            out.append({"start": s, "end": e, "kwh": kwh})
+    return sorted(out, key=lambda p: p["start"])
+
+
+def _local(value) -> datetime | None:
+    t = value if isinstance(value, datetime) else dt_util.parse_datetime(value)
+    return dt_util.as_local(t) if t is not None else None
+
+
+def follow_schedule(periods: list[dict], horizon: list[datetime], other_load: list[float],
+                    fuse_kwh: float) -> list[float]:
+    """Spread the other app's periods over the hours, within what the fuse has left."""
+    out = vvb_schedule([{"s": p["start"].timestamp() * 1000, "e": p["end"].timestamp() * 1000, "kwh": p["kwh"]}
+                        for p in periods], horizon)
+    return [min(v, max(0.0, fuse_kwh - o)) for v, o in zip(out, other_load)]
 
 
 def car_need_kwh(soc: float | None, target: float | None, capacity_kwh: float, efficiency: float = 0.9) -> float:

@@ -17,7 +17,7 @@
  * type: custom:battery-planner-health-card     solprognosens källa och batteriets slitage
  * entity: sensor.batteriplanerare_plan   (valfri, standard)
  */
-const CARD_VERSION = "0.24.0";
+const CARD_VERSION = "0.25.0";
 
 const C = {
   bg: "var(--ha-card-background, var(--card-background-color, #14161b))",
@@ -352,6 +352,9 @@ class BatteryPlannerCard extends HTMLElement {
     const car = st.attributes.elbil || {};
     const vvb = st.attributes.varmvatten || {};
     const spanTxt = (ps) => (ps || []).slice(0, 3).map((p) => `${hh(new Date(p.start))}–${hh(new Date(p.end))}`).join(", ");
+    // The car's times from another app (e.g. Tibber) are exact, so show the minutes
+    const clock = (t) => new Date(t).toLocaleTimeString("sv-SE", { hour: "2-digit", minute: "2-digit" });
+    const carTimes = () => car.schema && car.schema.length ? car.schema.slice(0, 3).map((p) => `${clock(p.start)}–${clock(p.end)}`).join(", ") : spanTxt(car.perioder);
 
     this.shadowRoot.innerHTML = `
       <style>${this._css()}</style>
@@ -396,7 +399,7 @@ class BatteryPlannerCard extends HTMLElement {
         ${c.show_charging && view !== "history" ? this._lastCharge(st.attributes.senaste_laddning) + this._charging(st.attributes.plan || []) : ""}
         ${(car.perioder && car.perioder.length) || (vvb.perioder && vvb.perioder.length) || car.inkopplad === false ? `<div class="loads">
           ${vvb.perioder ? `<div><ha-icon icon="mdi:water-boiler"></ha-icon><span>Varmvatten</span><b>${vvb.perioder.length ? `${spanTxt(vvb.perioder)} · ${vvb.planerat_kwh} kWh` : "inget planerat"}</b></div>` : ""}
-          ${car.laddniva !== undefined ? `<div><ha-icon icon="mdi:car-electric"></ha-icon><span>Elbil</span><b>${car.inkopplad === false ? "inte inkopplad" : car.perioder && car.perioder.length ? `${spanTxt(car.perioder)} · ${car.planerat_kwh} kWh` : "fulladdad"}</b></div>` : ""}
+          ${car.laddniva !== undefined ? `<div><ha-icon icon="mdi:car-electric"></ha-icon><span>Elbil</span><b>${car.inkopplad === false ? "inte inkopplad" : car.perioder && car.perioder.length ? `${carTimes()} · ${car.planerat_kwh} kWh` : car.kalla === "schema" ? "inget planerat" : "fulladdad"}</b></div>` : ""}
         </div>` : ""}
         ${heat.eldar ? `<div class="fire"><ha-icon icon="mdi:fireplace"></ha-icon>Det eldas – prognosen räknar med att värmepumpen vilar${heat.typisk_eldning_h ? ` (brukar brinna ~${Math.round(heat.typisk_eldning_h)} h)` : ""}</div>` : ""}
         <div class="foot">
