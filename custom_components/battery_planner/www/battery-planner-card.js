@@ -5,8 +5,8 @@
  *   charging_rows: 6
  *   Flikar "Närmaste dygnet", "Imorgon" och "Historik" (vad batteriet gjorde, dag för dag, ca 8 dygn bakåt).
  *   collapsed: true       (allt under raden "Laddar …, används …" fälls ihop bakom "Visa mer")
- *   show_controls: true   (snabbinställningar: "Tillåt export" och "Sälj nu")
- *   show_inverter: true   (rad med styrläge och vad växelriktaren ska göra nu)
+ *   show_controls: true   ("Stoppa batteriet" och "Använd batteriet"; under "Visa mer" även "Ladda billigt", "Export" och "Sälj nu")
+ *   show_inverter: true   (under "Visa mer": vad växelriktaren ska göra nu; fel och varningar syns alltid)
  *   export_entity: switch.batteriplanerare_tillat_export
  *   sell_now_entity: switch.batteriplanerare_salj_nu
  *   stop_entity: switch.batteriplanerare_stoppa_batteriet   (styrläget: "Stoppa batteriet")
@@ -17,7 +17,7 @@
  * type: custom:battery-planner-health-card     solprognosens källa och batteriets slitage
  * entity: sensor.batteriplanerare_plan   (valfri, standard)
  */
-const CARD_VERSION = "0.25.0";
+const CARD_VERSION = "0.26.0";
 
 const C = {
   bg: "var(--ha-card-background, var(--card-background-color, #14161b))",
@@ -393,9 +393,11 @@ class BatteryPlannerCard extends HTMLElement {
             ? `<div class="next link" data-saving="imorgon" role="button" tabindex="0" title="Tryck för detaljer: det planen räknar med att spara imorgon, bokfört som en vanlig dag"><ha-icon icon="mdi:piggy-bank-outline"></ha-icon>Beräknad besparing imorgon: <b>${fmtKr(tomFc)}</b><ha-icon class="chev" icon="mdi:information-outline"></ha-icon></div>`
             : "") + this._gridGain(st.attributes.natladdning_vinst) + this._daySchedule(tom)
           : `<div class="next"><ha-icon icon="mdi:clock-outline"></ha-icon>${nextEventText(plan)}</div>${this._gridGain(st.attributes.natladdning_vinst)}`}
+        ${c.show_inverter && view === "next" ? this._inverterAlerts(st.attributes.styrning) : ""}
+        ${c.show_controls ? this._manualButtons() : ""}
+        ${this._more(view, `
         ${c.show_inverter && view === "next" ? this._inverter(st.attributes.styrning) : ""}
         ${c.show_controls ? this._controls() : ""}
-        ${this._more(view, `
         ${c.show_charging && view !== "history" ? this._lastCharge(st.attributes.senaste_laddning) + this._charging(st.attributes.plan || []) : ""}
         ${(car.perioder && car.perioder.length) || (vvb.perioder && vvb.perioder.length) || car.inkopplad === false ? `<div class="loads">
           ${vvb.perioder ? `<div><ha-icon icon="mdi:water-boiler"></ha-icon><span>Varmvatten</span><b>${vvb.perioder.length ? `${spanTxt(vvb.perioder)} · ${vvb.planerat_kwh} kWh` : "inget planerat"}</b></div>` : ""}
@@ -420,16 +422,17 @@ class BatteryPlannerCard extends HTMLElement {
     this._render();
   }
 
-  /** Quick settings: allow export and "Sälj nu" (both only affect the planner in shadow mode). */
+  /** Quick settings behind "Visa mer": "Ladda billigt", allow export and "Sälj nu". */
   _controls() {
     const c = this._config;
     const exp = this._hass.states[c.export_entity];
     const sell = this._hass.states[c.sell_now_entity];
-    if (!exp && !sell) return "";
+    const charge = this._chargeButton();
+    if (!exp && !sell && !charge) return "";
     const expOn = exp && exp.state === "on";
     const sellOn = sell && sell.state === "on";
     return `<div class="ctrls">
-      ${this._manualButtons()}
+      ${charge}
       ${exp ? `<button class="ctrl ${expOn ? "on" : ""}" data-toggle="${c.export_entity}" aria-pressed="${expOn}"
         title="Får planen sälja från batteriet när det lönar sig">
         <ha-icon icon="mdi:transmission-tower-export"></ha-icon>Export ${expOn ? "på" : "av"}</button>` : ""}
@@ -443,13 +446,6 @@ class BatteryPlannerCard extends HTMLElement {
           : `<button class="ctrl" data-ask-sell aria-pressed="false" title="Sälj från batteriet resten av timmen, ner till reserven. Du får bekräfta först.">
               <ha-icon icon="mdi:cash-fast"></ha-icon>Sälj nu</button>`}
     </div>`;
-  }
-
-  /** Control mode only: stop the real battery (it stands still and the inverter can sleep) or
-   * start using it. Each button only shows when it would change something; an active one
-   * is highlighted, and a tap on it hands control back to the plan. */
-  _manualButtons() {
-    return this._chargeButton() + this._stopUseButtons();
   }
 
   /** "Ladda billigt": fill the battery in the cheapest known hours and keep the energy. */
@@ -470,39 +466,30 @@ class BatteryPlannerCard extends HTMLElement {
     return live !== null ? live : (s ? s.urladdning_pct ?? null : null);
   }
 
-  _stopUseButtons() {
+  /** Control mode only: stop the real battery (it stands still and the inverter can sleep) or use
+   * it whatever the plan says. Both always show, so the battery can be used also before the plan
+   * holds it; an active one is highlighted, and a tap on it hands control back to the plan.
+   * During a grid charge they are hidden, since the charge ends the override at once. */
+  _manualButtons() {
     const c = this._config;
     const stop = this._hass.states[c.stop_entity];
     const use = this._hass.states[c.use_entity];
     if (!stop || !use || stop.state === "unavailable" || use.state === "unavailable") return "";
     const st = this._hass.states[c.entity];
-    const s = (st && st.attributes.styrning) || {};
-    const n = s.nu || {};
-    const charging = n.priority === "Battery first";
-    // The battery covers the house in Load first unless the discharge rate is 0 %. Read the rate
-    // live: the attribute is only refreshed with the plan, so it lagged after a write.
-    const rate = this._liveRate(s) ?? 100;
-    // A stop level just under the charge ("Spara billig el", sleep) holds the battery still in Load first
-    const held = n.hold_stop_pct !== undefined && n.hold_stop_pct !== null;
-    const used = !charging && !held && (n.priority === "Grid first" ? (n.discharge_pct || 0) > 0 : rate > 0);
-    if (stop.state === "on") {
-      return `<button class="ctrl on" data-toggle="${c.stop_entity}" aria-pressed="true" title="Batteriet står still tills du trycker igen eller nästa nätladdning. Tryck för att följa planen.">
-          <ha-icon icon="mdi:battery-off-outline"></ha-icon>Batteriet stoppat · följ planen</button>
-        <button class="ctrl" data-toggle="${c.use_entity}" title="Batteriet täcker huset igen. Efter ett stopp kan växelriktaren låta batteriet vila upp till cirka 3 timmar innan det börjar.">
-          <ha-icon icon="mdi:battery-arrow-down-outline"></ha-icon>Använd batteriet</button>`;
-    }
-    if (use.state === "on") {
-      return `<button class="ctrl on" data-toggle="${c.use_entity}" aria-pressed="true" title="Batteriet täcker huset tills du trycker igen eller nästa nätladdning. Tryck för att följa planen.">
-          <ha-icon icon="mdi:battery-arrow-down-outline"></ha-icon>Batteriet används · följ planen</button>
-        <button class="ctrl" data-toggle="${c.stop_entity}" title="Batteriet står still och växelriktaren kan gå i viloläge">
-          <ha-icon icon="mdi:battery-off-outline"></ha-icon>Stoppa batteriet</button>`;
-    }
-    if (charging) return "";
-    return used
-      ? `<button class="ctrl" data-toggle="${c.stop_entity}" title="Batteriet står still och växelriktaren kan gå i viloläge, tills du trycker på Använd eller nästa nätladdning">
-          <ha-icon icon="mdi:battery-off-outline"></ha-icon>Stoppa batteriet</button>`
-      : `<button class="ctrl" data-toggle="${c.use_entity}" title="Batteriet täcker huset, tills du trycker igen eller nästa nätladdning">
-          <ha-icon icon="mdi:battery-arrow-down-outline"></ha-icon>Använd batteriet</button>`;
+    const n = ((st && st.attributes.styrning) || {}).nu || {};
+    const stopOn = stop.state === "on", useOn = use.state === "on";
+    if (!stopOn && !useOn && n.priority === "Battery first") return "";
+    const button = (id, on, icon, txt, title) =>
+      `<button class="ctrl ${on ? "on" : ""}" data-toggle="${id}" aria-pressed="${on}" title="${title}">
+        <ha-icon icon="${icon}"></ha-icon>${txt}</button>`;
+    return `<div class="ctrls">
+      ${button(c.stop_entity, stopOn, "mdi:battery-off-outline", stopOn ? "Batteriet stoppat · följ planen" : "Stoppa batteriet",
+        stopOn ? "Batteriet står still tills du trycker igen eller nästa nätladdning. Tryck för att följa planen."
+          : "Batteriet står still och växelriktaren kan gå i viloläge, tills du trycker igen eller nästa nätladdning")}
+      ${button(c.use_entity, useOn, "mdi:battery-arrow-down-outline", useOn ? "Batteriet används · följ planen" : "Använd batteriet",
+        useOn ? "Batteriet täcker huset tills du trycker igen eller nästa nätladdning. Tryck för att följa planen."
+          : "Batteriet täcker huset ner till reserven även när planen vill spara det, tills du trycker igen eller nästa nätladdning")}
+    </div>`;
   }
 
   // Whether the inverter sleeps (standby, 0 W) or stays awake and draws power while the battery waits.
@@ -562,7 +549,7 @@ class BatteryPlannerCard extends HTMLElement {
       `Batteriet står still men växelriktaren är vaken och drar ${w} W från nätet. Den somnar ungefär 45 min efter att batteriet nått reserven eller stoppnivån. Tryck för att öppna växelriktarens AC-effekt.`, ids.ac);
   }
 
-  /** What the control mode wants from the inverter now, any error and the last write. */
+  /** What the control mode wants from the inverter now and the last write (behind "Visa mer"). */
   _inverter(s) {
     if (!s || !s.nu) return "";
     const n = s.nu;
@@ -575,16 +562,22 @@ class BatteryPlannerCard extends HTMLElement {
     const log = (s.logg || []).filter((l) => (l.skrev || []).length);
     const last = log.length ? new Date(log[log.length - 1].tid) : null;
     const lastTxt = last ? ` · skrev senast ${last.toLocaleDateString("sv-SE") === new Date().toLocaleDateString("sv-SE") ? "" : last.toLocaleDateString("sv-SE", { day: "numeric", month: "short" }) + " "}${last.toLocaleTimeString("sv-SE", { hour: "2-digit", minute: "2-digit" })}` : "";
-    const others = (s.andra_aktiva_slottar || []);
     const head = writes ? `Växelriktaren (slot ${s.slot})` : "Styrningen skulle sätta";
     return `<div class="inv ${writes ? "on" : ""}" title="${writes ? "Planeraren styr växelriktaren" : "Skuggläge: inget skrivs till växelriktaren"}">
       <ha-icon icon="mdi:solar-power-variant"></ha-icon>
       <div><div>${head}: <b>${parts.join(" · ")}</b></div>
       <div class="why">${n.reason || ""}${writes ? lastTxt : ""}</div></div>
-    </div>
-    ${s.fel ? `<div class="inv err"><ha-icon icon="mdi:alert-circle-outline"></ha-icon><div>Kunde inte skriva till växelriktaren: ${s.fel}</div></div>` : ""}
+    </div>`;
+  }
+
+  /** Errors and warnings about the inverter. Always visible, not folded away. */
+  _inverterAlerts(s) {
+    if (!s || !s.nu) return "";
+    const n = s.nu;
+    const others = s.andra_aktiva_slottar || [];
+    return `${s.fel ? `<div class="inv err"><ha-icon icon="mdi:alert-circle-outline"></ha-icon><div>Kunde inte skriva till växelriktaren: ${s.fel}</div></div>` : ""}
     ${n.priority === "Load first" && n.hold_stop_pct == null && n.discharge_pct !== 0 && this._liveRate(s) === 0 && s.for_hand !== "stop" ? `<div class="inv warn"><ha-icon icon="mdi:alert-outline"></ha-icon><div>Urladdningstakten är 0 %. Då täcker batteriet inte huset i Load first heller.</div></div>` : ""}
-    ${writes && others.length ? `<div class="inv warn"><ha-icon icon="mdi:alert-outline"></ha-icon><div>Slot ${others.join(", ")} är också på. Nätladdning och stoppnivåer gäller för alla slottar.</div></div>` : ""}`;
+    ${s.skriver && others.length ? `<div class="inv warn"><ha-icon icon="mdi:alert-outline"></ha-icon><div>Slot ${others.join(", ")} är också på. Nätladdning och stoppnivåer gäller för alla slottar.</div></div>` : ""}`;
   }
 
   /** Everything below the summary line, folded away behind "Visa mer" unless collapsed: false. */
