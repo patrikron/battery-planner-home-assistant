@@ -2,7 +2,7 @@
 
 DOMAIN = "battery_planner"
 NAME = "Batteriplanerare"
-VERSION = "0.24.0"
+VERSION = "0.25.0"
 
 CONF_PRICE_ENTITY = "price_entity"
 CONF_SELL_ENTITY = "sell_entity"
@@ -37,6 +37,7 @@ CONF_CAR_PLUG_ENTITY = "car_plug_entity"
 CONF_CAR_CAPACITY = "car_capacity_kwh"
 CONF_CAR_POWER = "car_power_kw"
 CONF_CAR_READY_BY = "car_ready_by"
+CONF_CAR_SCHEDULE_ENTITY = "car_schedule_entity"  # another app's planned charging: attribute `perioder` [{start, end, kwh}]
 CONF_GRID_REWARD_ENTITY = "grid_reward_entity"  # on while a grid service (e.g. Tibber Grid Rewards) runs the car
 CONF_PV_ENTITY = "pv_energy_entity"
 CONF_USE_SOLAR_FORECAST = "use_solar_forecast"

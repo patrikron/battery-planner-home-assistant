@@ -27,7 +27,7 @@ from .const import (
     CONF_IMPORT_ENTITY, CONF_MAX_CHARGE, CONF_MAX_DISCHARGE, CONF_MIN_SOC, CONF_PRICE_ENTITY,
     CONF_SELL_ENTITY, CONF_SELL_BUFFER, CONF_SELL_MARGIN, CONF_WEAR_COST, DEFAULTS, DOMAIN, FORECAST_WEEKS, HISTORY_DAYS,
     SOLAR_WEEKS, STEP_KWH, STORAGE_VERSION,
-    CONF_CAR_CAPACITY, CONF_CAR_ENERGY_ENTITY, CONF_CAR_PLUG_ENTITY, CONF_CAR_POWER, CONF_CAR_READY_BY,
+    CONF_CAR_CAPACITY, CONF_CAR_ENERGY_ENTITY, CONF_CAR_PLUG_ENTITY, CONF_CAR_POWER, CONF_CAR_READY_BY, CONF_CAR_SCHEDULE_ENTITY,
     CONF_CAR_SOC_ENTITY, CONF_CAR_TARGET_ENTITY, CONF_CAR_TARGET_PCT, CONF_VVB_ENERGY_ENTITY, CONF_VVB_PLAN_ENTITY,
     CONF_PV_ENTITY, CONF_USE_SOLAR_FORECAST, CONF_MAX_SOC, CONF_BATTERY_PRICE, CONF_LIFETIME_MWH,
     HIGH_SOC, HOLD_COST, CONF_SPARE_HEAT_KW, CONF_SPARE_BUFFER, SPARE_OFF_HOURS,
@@ -43,7 +43,9 @@ from .const import (
 from .control import (
     BATTERY_FIRST, CONTROL_MODES, CONTROL_OFF, GRID_FIRST, LOAD_FIRST, MIN_GRID_KWH, SLEEP_HOLD_MIN_H, Command, InverterControl, plan_command,
 )
-from .loads import car_need_kwh, next_ready_by, schedule_car, spans, vvb_schedule
+from .loads import (
+    car_need_kwh, follow_schedule, next_ready_by, read_schedule, schedule_car, spans, vvb_schedule,
+)
 from .forecast import (
     DEFAULT_FIRE_FACTORS, build_profile, fit_heating, forecast, heating_forecast, heating_model,
     hours_since_fire, learn_fire_factors, typical_fire_hours, update_correction,
@@ -320,6 +322,9 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if getattr(self, "_unsub_car", None):
             self._unsub_car()
             self._unsub_car = None
+        if getattr(self, "_unsub_schedule", None):
+            self._unsub_schedule()
+            self._unsub_schedule = None
         if self._unsub_reward:
             self._unsub_reward()
             self._unsub_reward = None
@@ -354,11 +359,41 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not getattr(self, "_unsub_fill", None):
             self._unsub_fill = async_track_time_interval(self.hass, self._check_fill, timedelta(seconds=FILL_CHECK_S))
         ent = self._opt(CONF_CAR_ENERGY_ENTITY)
+        schedule = self._opt(CONF_CAR_SCHEDULE_ENTITY)
+        if schedule and not getattr(self, "_unsub_schedule", None):
+            self._unsub_schedule = async_track_state_change_event(self.hass, [schedule], self._on_car_schedule)
         if not ent or getattr(self, "_unsub_car", None):
             return
         self._unsub_car = async_track_state_change_event(self.hass, [ent], self._on_car_energy)
         kwh = self._float_state(ent)
         self._car_samples = [(dt_util.utcnow(), kwh)] if kwh is not None else []
+
+    def _car_schedule(self) -> list[dict] | None:
+        """The car's charging planned by another app, None without the field or while its sensor is
+        unavailable (then the planner picks the cheapest hours itself)."""
+        st = self.hass.states.get(self._opt(CONF_CAR_SCHEDULE_ENTITY) or "")
+        if st is None or st.state == "unavailable":
+            return None
+        return read_schedule(st.attributes.get("perioder"))
+
+    @callback
+    def _on_car_schedule(self, event) -> None:
+        """The other app moved the car's charging: plan the battery again now."""
+        def key(st):
+            periods = read_schedule(st.attributes.get("perioder")) if st and st.state != "unavailable" else None
+            now = dt_util.now()
+            return None if periods is None else [
+                (max(p["start"], now), p["end"], round(p["kwh"])) for p in periods if p["end"] > now]
+        old, new = key(event.data.get("old_state")), key(event.data.get("new_state"))
+        if (old is None) != (new is None) or (new is not None and self._schedule_moved(old, new)):
+            self.hass.async_create_task(self.async_request_refresh())
+
+    @staticmethod
+    def _schedule_moved(old: list, new: list) -> bool:
+        """Other periods, or one moved at least 5 minutes or changed at least 1 kWh."""
+        return len(old) != len(new) or any(
+            abs((a[0] - b[0]).total_seconds()) >= 300 or abs((a[1] - b[1]).total_seconds()) >= 300 or a[2] != b[2]
+            for a, b in zip(old, new))
 
     async def _check_fill(self, _now=None) -> None:
         """While the plan gives the car this hour, look every minute whether it charges, so the
@@ -1556,7 +1591,8 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Electric car: plan the cheapest hours before the ready-by time, within the fuse
         car_fc = [0.0] * len(horizon)
         self._car_info = {}
-        if self._opt(CONF_CAR_SOC_ENTITY):
+        schedule = self._car_schedule()
+        if self._opt(CONF_CAR_SOC_ENTITY) or self._opt(CONF_CAR_SCHEDULE_ENTITY):
             plug = self.hass.states.get(self._opt(CONF_CAR_PLUG_ENTITY) or "")
             charging_kw = min(self._car_charging_kw(), float(self._opt(CONF_CAR_POWER)))
             plugged = plug is None or plug.state == "on" or charging_kw > 0
@@ -1572,8 +1608,12 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # decides, or a grid service session): the rest of this hour is the car's
                 left_h = max(0.0, (horizon[0] + timedelta(hours=1) - dt_util.now()).total_seconds() / 3600)
                 now_kwh = min(charging_kw * left_h, max(0.0, self.fuse_kwh - other[0]))
-            car_fc = schedule_car(horizon, price, other, max(0.0, need - now_kwh),
-                                  float(self._opt(CONF_CAR_POWER)), self.fuse_kwh, ready)
+            if schedule is not None:
+                # Another app (e.g. Tibber) runs the car and says when: no guessing
+                car_fc = follow_schedule(schedule if plugged else [], horizon, other, self.fuse_kwh)
+            else:
+                car_fc = schedule_car(horizon, price, other, max(0.0, need - now_kwh),
+                                      float(self._opt(CONF_CAR_POWER)), self.fuse_kwh, ready)
             if car_fc and now_kwh > car_fc[0]:
                 car_fc[0] = now_kwh
             self._car_info = {
@@ -1581,7 +1621,12 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "laddar_nu_kw": round(charging_kw, 1),
                 "klar_senast": ready.isoformat(), "planerat_kwh": round(sum(car_fc), 1),
                 "ladda_nu": bool(car_fc and car_fc[0] > 0.05), "perioder": spans(car_fc, horizon),
+                "kalla": "schema" if schedule is not None else "planeraren",
             }
+            if schedule is not None and plugged:
+                self._car_info["schema"] = [
+                    {"start": p["start"].isoformat(), "end": p["end"].isoformat(), "kwh": round(p["kwh"], 1)}
+                    for p in schedule if p["end"] > dt_util.now()]
         self._vvb_info = {"perioder": spans(vvb_fc, horizon), "planerat_kwh": round(sum(vvb_fc), 1)} if vvb_ent else {}
 
         load = [b_ + h_ + v_ + c_ for b_, h_, v_, c_ in zip(base, heat_fc, vvb_fc, car_fc)]
