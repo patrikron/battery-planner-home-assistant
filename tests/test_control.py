@@ -888,3 +888,67 @@ async def test_grid_reward_writes_nothing_in_shadow_mode(hass):
     hass.states.async_set("binary_sensor.reward", "on")
     await hass.async_block_till_done()
     assert not coord._resting and not _calls(svc)
+
+
+async def test_a_charge_that_began_is_finished_under_the_limit(hass):
+    entry, _svc = await _setup(hass, CONTROL_GRID_CHARGE)
+    hass.states.async_set("sensor.soc", "30")
+    hass.config_entries.async_update_entry(entry, options={
+        **entry.data, "capacity_kwh": 30, "min_soc_pct": 10, "max_charge_kw": 5, "wear_cost": 0.15,
+        "save_cheap": True, "min_grid_gain_kr": 8, "soc_entity": "sensor.soc"})
+    await hass.async_block_till_done()
+    coord = hass.data[DOMAIN][entry.entry_id]
+    _services(hass)
+
+    async def plan(soc):
+        hass.states.async_set("sensor.soc", str(soc))
+        await coord.async_refresh()
+        await hass.async_block_till_done()
+        assert coord.last_update_success
+        return coord.data["grid_gain"]
+
+    # About 1 kr, slowly rising so that now is always cheapest
+    rising = [1.0 + 0.002 * h for h in range(48)]
+    hass.states.async_set("sensor.price", "1.0", {"raw_today": _raw(0, rising[:24]), "raw_tomorrow": _raw(1, rising[24:])})
+    # 2 kr on a normal day: filling the battery is worth it, the last 4 kWh alone are not
+    with patch.object(type(coord), "_typical_price", return_value=2.0):
+        gain = await plan(86)
+        assert gain["hoppad"] and not gain["laddar_klart"] and coord._command.priority == LOAD_FIRST
+        assert (await plan(30))["vinst"] > 8
+        assert coord._command.priority == BATTERY_FIRST and 1.0 <= coord.state["grid_run"]["price"] < 1.1
+        gain = await plan(86)
+        assert 0 < gain["vinst"] < 8 and gain["laddar_klart"] and not gain["hoppad"]
+        assert coord._command.priority == BATTERY_FIRST
+        # Full: the charge is over, and a small top-up later must pass the limit again
+        await plan(100)
+        assert "grid_run" not in coord.state
+        assert (await plan(86))["hoppad"] and coord._command.priority == LOAD_FIRST
+
+        # Too dear compared with what the plan was willing to pay, or a raised limit: stops
+        await plan(30)
+        coord.state["grid_run"]["price"] = 0.7
+        assert (await plan(86))["hoppad"]
+        await plan(30)
+        coord.state["grid_run"]["limit"] = 5
+        assert (await plan(86))["hoppad"]
+
+
+async def test_goes_on_after_the_plan_when_the_energy_is_saved_for_a_dearer_day(hass):
+    entry, _svc = await _setup(hass, CONTROL_GRID_CHARGE)
+    hass.states.async_set("sensor.soc", "86")
+    hass.config_entries.async_update_entry(entry, options={
+        **entry.data, "capacity_kwh": 30, "min_soc_pct": 10, "wear_cost": 0.15, "save_cheap": True,
+        "soc_entity": "sensor.soc", "phase_current_entities": ["sensor.l1", "sensor.l2", "sensor.l3"]})
+    await hass.async_block_till_done()
+    coord = hass.data[DOMAIN][entry.entry_id]
+    now = dt_util.now()
+    now_h = now.replace(minute=0, second=0, microsecond=0)
+    coord.state["plan"] = [{"start": (now_h + timedelta(hours=k)).isoformat(), "price": 0.93, "grid_charge": 0.0,
+                            "to_load": 0.0, "to_grid": 0.0, "soc_end": 25.75} for k in range(12)]
+    coord.state["charge_goal"] = {"pct": 100, "price": 0.95, "t": now.isoformat()}
+    coord.guard.room_kw = 5.0
+    with patch.object(type(coord), "_typical_price", return_value=1.0):
+        assert coord._charge_around_plan(Command()).priority == LOAD_FIRST   # not worth more another day
+    with patch.object(type(coord), "_typical_price", return_value=2.0):
+        cmd = coord._charge_around_plan(Command())
+        assert cmd.priority == BATTERY_FIRST and cmd.stop_pct == 100 and cmd.reason.startswith("laddar vidare")

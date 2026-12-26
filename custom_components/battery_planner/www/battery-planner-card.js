@@ -17,7 +17,7 @@
  * type: custom:battery-planner-health-card     solprognosens källa och batteriets slitage
  * entity: sensor.batteriplanerare_plan   (valfri, standard)
  */
-const CARD_VERSION = "0.26.0";
+const CARD_VERSION = "0.28.0";
 
 const C = {
   bg: "var(--ha-card-background, var(--card-background-color, #14161b))",
@@ -674,6 +674,8 @@ class BatteryPlannerCard extends HTMLElement {
     const grid = g.vinst == null ? ""
       : g.hoppad
       ? `<div class="fc gain" title="Nätladdningen hade gett mindre än gränsen under Konfigurera, så batteriet laddar bara från solen">Ingen nätladdning: den hade gett ${fmtKr(g.vinst)}, gränsen är ${fmtKr(g.grans)}</div>`
+      : g.laddar_klart
+      ? `<div class="fc gain" title="Gränsen avgör bara om en laddning börjar. En påbörjad laddning går klart så länge priset är lågt">Laddningen går klart: resten väntas ge ${fmtKr(g.vinst)}</div>`
       : `<div class="fc gain" title="Vad nätladdningen i planen väntas ge efter förluster, tomgång och slitage">Nätladdningen väntas ge ${fmtKr(g.vinst)} (gräns ${fmtKr(g.grans)})</div>`;
     const kept = (g.sparade_dagar || []).map((d) => {
       const day = new Date(`${d.dag}T12:00:00`).toLocaleDateString("sv-SE", { weekday: "long" });
