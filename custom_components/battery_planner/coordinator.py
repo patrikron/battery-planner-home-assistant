@@ -24,7 +24,7 @@ from homeassistant.util import dt as dt_util
 from .const import (
     CONF_AHEAD_KR, CONF_ALLOW_EXPORT, CONF_CAPACITY, CONF_EFFICIENCY, CONF_EXPORT_ENTITY, CONF_FIRE_ENTITY, CONF_IDLE_W, CONF_MIN_GRID_GAIN, CONF_WAKE_COST,
     CONF_FIRE_THRESHOLD, CONF_FUSE_A, CONF_HEATING_ENTITIES, CONF_OUTDOOR_ENTITY, CONF_WEATHER_ENTITY,
-    CONF_IMPORT_ENTITY, CONF_MAX_CHARGE, CONF_MAX_DISCHARGE, CONF_MIN_SOC, CONF_PRICE_ENTITY,
+    CONF_IMPORT_ENTITY, CONF_MAX_CHARGE, CONF_MAX_DISCHARGE, CONF_MIN_SOC, CONF_RESERVE_BUFFER, CONF_PRICE_ENTITY,
     CONF_SELL_ENTITY, CONF_SELL_BUFFER, CONF_SELL_MARGIN, CONF_WEAR_COST, DEFAULTS, DOMAIN, FORECAST_WEEKS, HISTORY_DAYS,
     SOLAR_WEEKS, STEP_KWH, STORAGE_VERSION,
     CONF_CAR_CAPACITY, CONF_CAR_ENERGY_ENTITY, CONF_CAR_PLUG_ENTITY, CONF_CAR_POWER, CONF_CAR_READY_BY, CONF_CAR_SCHEDULE_ENTITY,
@@ -140,11 +140,44 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return self.entry.options.get(key, self.entry.data.get(key, DEFAULTS.get(key)))
 
     @property
+    def reserve_pct(self) -> float:
+        """Lowest state of charge the plan uses. In control mode this is the reserve plus a buffer
+        for what the inverter takes itself, see _floor_pct()."""
+        reserve = float(self._opt(CONF_MIN_SOC))
+        if self.controlling and self._opt(CONF_SOC_ENTITY):
+            reserve += float(self._opt(CONF_RESERVE_BUFFER) or 0)
+        return min(reserve, float(self._opt(CONF_MAX_SOC)))
+
+    def _floor_pct(self) -> int | None:
+        """On-grid stop level in Load first: the reserve plus the buffer, but always under the
+        real state of charge.
+
+        The inverter wakes at 08:00 and may take its own use from the battery. With the stop
+        level at or above the state of charge it then charges from the grid by itself. So once the
+        battery is under the buffer's top the level follows it down, never under the reserve, and
+        it goes up again when the battery has been charged."""
+        reserve, top = int(round(float(self._opt(CONF_MIN_SOC)))), int(round(self.reserve_pct))
+        ctl = self.state["control"]
+        if top <= reserve:
+            ctl.pop("floor_pct", None)
+            return None
+        soc = self.real_soc_pct()
+        level = ctl.get("floor_pct")
+        if soc:   # not unknown, and not the 0 it reports while the battery restarts
+            if soc > top:
+                level = top
+            elif level is None or soc < level:
+                level = int(soc) - 1
+        level = max(reserve, min(top, int(level if level is not None else reserve)))
+        ctl["floor_pct"] = level
+        return level
+
+    @property
     def params(self) -> BatteryParams:
         eff = float(self._opt(CONF_EFFICIENCY)) / 100
         return BatteryParams(
             capacity_kwh=float(self._opt(CONF_CAPACITY)),
-            min_soc=float(self._opt(CONF_MIN_SOC)) / 100,
+            min_soc=self.reserve_pct / 100,
             max_soc=float(self._opt(CONF_MAX_SOC)) / 100,
             high_soc=HIGH_SOC, hold_cost=HOLD_COST,
             max_charge_kw=float(self._opt(CONF_MAX_CHARGE)),
@@ -999,6 +1032,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if planned or cmd.reason == EARLY_REASON:
                 self._note_goal()
             cmd = self._charge_ahead(cmd)
+        cmd = replace(cmd, floor_pct=self._floor_pct())
         self._command = cmd
         self._active_reason = cmd.reason
         if self.guard is not None:
@@ -1105,7 +1139,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         now = dt_util.now()
         until = _parse_time(ctl.get("wake_until"))
         soc = self.real_soc_pct()
-        above = soc is None or soc > float(self._opt(CONF_MIN_SOC)) + 1
+        above = soc is None or soc > self.reserve_pct + 1
         if not above or not self._battery_asleep():
             if until is not None:
                 ctl.pop("wake_until", None)
@@ -1214,7 +1248,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return cmd
         else:
             soc = self.real_soc_pct()
-            reserve = float(self._opt(CONF_MIN_SOC))
+            reserve = self.reserve_pct
             if soc is None or soc - 1 <= reserve:
                 return cmd   # no real state of charge, or nothing to hold above the reserve
             pct = int(soc) - 1
@@ -1296,7 +1330,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return cmd
         else:
             soc = self.real_soc_pct()
-            reserve = float(self._opt(CONF_MIN_SOC))
+            reserve = self.reserve_pct
             if soc is None or soc - 1 <= reserve:
                 return cmd
             pct = int(soc) - 1
