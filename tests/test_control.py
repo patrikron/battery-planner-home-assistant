@@ -952,3 +952,25 @@ async def test_goes_on_after_the_plan_when_the_energy_is_saved_for_a_dearer_day(
     with patch.object(type(coord), "_typical_price", return_value=2.0):
         cmd = coord._charge_around_plan(Command())
         assert cmd.priority == BATTERY_FIRST and cmd.stop_pct == 100 and cmd.reason.startswith("laddar vidare")
+
+
+async def test_charge_cheap_goes_before_the_limit(hass):
+    entry, _svc = await _setup(hass, CONTROL_GRID_CHARGE)
+    hass.states.async_set("sensor.soc", "86")
+    hass.config_entries.async_update_entry(entry, options={
+        **entry.data, "capacity_kwh": 30, "min_soc_pct": 10, "wear_cost": 0.15,
+        "min_grid_gain_kr": 50, "soc_entity": "sensor.soc"})
+    await hass.async_block_till_done()
+    coord = hass.data[DOMAIN][entry.entry_id]
+    _services(hass)
+
+    async def bought():
+        await coord.async_refresh()
+        await hass.async_block_till_done()
+        return sum(r["grid_charge"] for r in coord.state["plan"])
+
+    assert await bought() < 0.05
+    coord.state["control"]["manual"] = "charge"
+    assert await bought() > 3.5
+    coord.state["control"]["manual"] = None
+    assert await bought() < 0.05            # the button is off: the limit counts again

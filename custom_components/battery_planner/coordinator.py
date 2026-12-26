@@ -1660,6 +1660,8 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if manual == "charge" and soc_now >= bp.hi - 2 * bp.step_kwh:
             self.state["control"]["manual"] = None   # "Ladda billigt" is done when the battery is full
             manual = None
+        if manual == "charge":
+            bp = replace(bp, min_grid_gain=0.0)   # the user asked for the charge: "Minsta vinst" does not stop it
         tv = self._terminal_value(price, bp, manual == "charge")
         # "Minsta vinst" also per day of use, but only when a kept battery can be held still and
         # asleep ("Spara billig el" or "Ladda billigt"); otherwise Load first uses it anyway.
