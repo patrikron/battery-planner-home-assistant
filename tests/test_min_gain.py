@@ -99,3 +99,36 @@ def test_a_day_that_started_is_not_stopped_when_little_is_left():
     # Only the started day is let through: another day under the limit is still kept
     other, kwh = used(4, run_days={1})
     assert kwh == 0
+
+
+def test_a_charge_that_began_may_finish_under_the_limit():
+    # Flat cheap prices and energy worth more later: the whole charge passes, its last part does not
+    n = 24
+    price, sell, load, surplus, room = [1.0] * n, [0.3] * n, [1.0] * n, [0.0] * n, [11.0] * n
+    bp = _bp(min_grid_gain=8, hold_sleeps=True)
+
+    def plan(soc, price=price, **kw):
+        return optimize(price, sell, load, surplus, room, soc, bp, 1.6, awake_now=True, **kw)
+
+    assert plan(3.0).hours[-1].soc_end > 29
+    stopped = plan(25.75)
+    assert stopped.grid_skipped and 0 < stopped.grid_gain < 8
+    done = plan(25.75, run_grid=[True] * 12 + [False] * 12)
+    assert done.grid_run and not done.grid_skipped and done.hours[-1].soc_end > 29
+    assert 0 < done.grid_gain < 8
+    # Only in the hours it may go on, and only when it pays
+    waits = plan(25.75, run_grid=[False, True] + [False] * 22)
+    assert waits.hours[0].grid_charge == 0 and waits.hours[1].grid_charge > 3
+    dear = plan(25.75, price=[2.0] * n, run_grid=[True] * n)
+    assert not dear.grid_run and sum(h.grid_charge for h in dear.hours) == 0
+
+
+def test_a_later_charge_must_pass_the_limit_by_itself():
+    # The battery is used in the evening; the charge after that is a new one
+    price = [1.0] * 2 + [1.9] * 6 + [1.0] * 6 + [1.9] * 4
+    n = len(price)
+    sell, load, surplus, room = [0.3] * n, [1.0] * n, [0.0] * n, [11.0] * n
+    bp = _bp(min_grid_gain=50, hold_sleeps=True)
+    plan = optimize(price, sell, load, surplus, room, 8.0, bp, 1.0, run_grid=[True] * n, awake_now=True)
+    assert plan.hours[0].grid_charge + plan.hours[1].grid_charge > 0.5
+    assert sum(h.grid_charge for h in plan.hours[2:]) == 0

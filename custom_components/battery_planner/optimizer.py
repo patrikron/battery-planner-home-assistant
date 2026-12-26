@@ -78,6 +78,7 @@ class PlanResult:
     total_cost_without: float = 0.0
     grid_gain: float | None = None  # kr the plan's grid charging gains over charging only from the sun
     grid_skipped: bool = False      # grid charging was left out because it gained less than bp.min_grid_gain
+    grid_run: bool = False          # under the limit, but a charge that has begun may finish
     use_skipped: list = field(default_factory=list)   # days the battery is kept: using it gained too little
     use_alt: dict = field(default_factory=dict)        # day -> the plan's hours had the battery been used that day
 
@@ -184,7 +185,7 @@ def saved_value(typical_price: float, bp: BatteryParams) -> float:
 
 def optimize(price, sell, load, surplus, grid_room, soc0: float, bp: BatteryParams,
              terminal_value: float | None = None, export_cap=None, days=None, no_discharge=None,
-             run_days=(), awake_now: bool = False) -> PlanResult:
+             run_days=(), awake_now: bool = False, run_grid=None) -> PlanResult:
     """Return the cost-minimising plan for the horizon.
 
     terminal_value: kr per kWh left in the battery at the end of the horizon.
@@ -199,6 +200,7 @@ def optimize(price, sell, load, surplus, grid_room, soc0: float, bp: BatteryPara
     small charge is moved next to other use instead of waking the battery on its own. Charging
     only from solar surplus is free, since the sun has already woken the inverter.
     ``awake_now``: the battery is awake when the horizon starts, so the first hour wakes nothing.
+    ``run_grid``: the hours in which a grid charge that has begun may go on, see ``_with_min_gain()``.
     """
     n = len(price)
     if n == 0:
@@ -213,7 +215,7 @@ def optimize(price, sell, load, surplus, grid_room, soc0: float, bp: BatteryPara
         terminal_value = default_terminal_value(price, bp)
     if bp.min_grid_gain > 0:
         return _with_min_gain(price, sell, load, surplus, grid_room, soc0, bp, terminal_value, export_cap,
-                              days, no_discharge, run_days, awake_now)
+                              days, no_discharge, run_days, awake_now, run_grid)
     if export_cap is None and bp.allow_export and bp.sell_buffer > 0:
         hi_load = [l * (1 + bp.sell_buffer) for l in load]
         hi_room = [max(0.0, r - (hl - l)) for r, l, hl in zip(grid_room, load, hi_load)]
@@ -280,7 +282,7 @@ def optimize(price, sell, load, surplus, grid_room, soc0: float, bp: BatteryPara
 
 
 def _with_min_gain(price, sell, load, surplus, grid_room, soc0, bp, terminal_value, export_cap,
-                   days=None, no_discharge=None, run_days=(), awake_now=False) -> PlanResult:
+                   days=None, no_discharge=None, run_days=(), awake_now=False, run_grid=None) -> PlanResult:
     """Keep the plan's grid charging only when it gains at least ``bp.min_grid_gain`` kr, and
     with ``days`` (a day key per hour) use the battery on a day only when that gains as much.
 
@@ -291,6 +293,11 @@ def _with_min_gain(price, sell, load, surplus, grid_room, soc0, bp, terminal_val
     ``run_days`` are days that already passed the limit and have started to use the battery.
     They are not checked again: only what is left of the day would be compared with a limit
     meant for the whole day, so the battery would stop in the middle of the evening.
+
+    ``run_grid`` (a bool per hour, None = no charge has begun) does the same for a grid charge:
+    what is left to charge gains less and less as the battery fills, so the limit only decides
+    whether a charge starts. The hours marked may be used until the battery is discharged next;
+    a later charge must pass the limit by itself.
     """
     bp0 = replace(bp, min_grid_gain=0.0)
 
@@ -305,12 +312,17 @@ def _with_min_gain(price, sell, load, surplus, grid_room, soc0, bp, terminal_val
     nd = list(no_discharge) if no_discharge is not None else [False] * len(price)
     room = grid_room
     plan = run(room, nd)
-    gain = None
+    gain, finishing = None, False
     if any(hp.grid_charge > 0.05 for hp in plan.hours):
         sun = run([0.0] * len(price), nd)
         gain = total(sun) - total(plan)
         if gain < bp.min_grid_gain:
-            room, plan = [0.0] * len(price), sun
+            room, full, plan = [0.0] * len(price), plan, sun
+            if run_grid is not None:
+                used = next((k for k, hp in enumerate(full.hours) if hp.to_load + hp.to_grid > 0.05), len(price))
+                room = [r if ok and k < used else 0.0 for k, (r, ok) in enumerate(zip(grid_room, run_grid))]
+                plan = run(room, nd)
+                finishing = any(hp.grid_charge > 0.05 for hp in plan.hours)
     skipped_use, alt = [], {}
     if days is not None:
         # Keeping one day can move the use to another day, also to one already checked (energy
@@ -339,7 +351,8 @@ def _with_min_gain(price, sell, load, surplus, grid_room, soc0, bp, terminal_val
         keys = [str(d) for d in order]
         skipped_use.sort(key=lambda s: keys.index(s["dag"]))
     plan.grid_gain = gain
-    plan.grid_skipped = gain is not None and gain < bp.min_grid_gain
+    plan.grid_run = finishing
+    plan.grid_skipped = gain is not None and gain < bp.min_grid_gain and not finishing
     plan.use_skipped = skipped_use
     plan.use_alt = alt
     return plan
