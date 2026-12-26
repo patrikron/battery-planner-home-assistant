@@ -22,6 +22,11 @@ Rules learned on the real inverter:
 - With the charge rate left at 1 % (from waking the battery) the inverter seems to take its own
   ~60 W from the battery in Load first and never fall asleep. It has slept with 6 % and more, so
   the rate is raised to MIN_SLEEP_CHARGE_PCT in Load first, where grid charge is off.
+- The inverter wakes at 08:00 and may take its own ~170 W from the battery for up to an hour. If
+  that brings the state of charge under the on-grid stop level it charges from the grid by itself,
+  even in Load first with grid charge off (seen at 14:00, at the charge rate last set). Load first
+  therefore stops at ``floor_pct``, a little above the reserve, and that level follows the state
+  of charge down to the reserve.
 - Only values that differ from the inverter's current state are written.
 """
 
@@ -66,6 +71,7 @@ class Command:
     charge_kw: float = 0.0              # charge power (before the fuse guard)
     plan_kw: float | None = None        # the plan's power, when charge_kw is raised to charge ahead
     hold_stop_pct: int | None = None    # sleep hold: Load first with the on-grid stop level here
+    floor_pct: int | None = None        # where the battery stops covering the house (None = the reserve)
     reason: str = ""
 
     def as_dict(self) -> dict[str, Any]:
@@ -196,7 +202,10 @@ class InverterControl:
         for eid in self.stop_discharge_ids:
             if cmd.hold_stop_pct is not None and eid == self.stop_discharge_ids[1]:
                 continue
-            out.append((eid, ("max", self.reserve_pct)))
+            limit = self.reserve_pct
+            if eid == self.stop_discharge_ids[1] and cmd.priority != BATTERY_FIRST and cmd.floor_pct is not None:
+                limit = max(limit, cmd.floor_pct)
+            out.append((eid, ("max", limit)))
         own = self.slot_ids(self.slot)
         if self.mode == CONTROL_FULL:
             for n in range(1, 5):
@@ -216,6 +225,9 @@ class InverterControl:
                 # Sleep hold: the battery covers the house down to this level, then the inverter
                 # goes to sleep (no idle draw). Safe only with grid charge off, set just above.
                 out.append((self.stop_discharge_ids[1], cmd.hold_stop_pct))
+            elif cmd.floor_pct is not None and cmd.floor_pct > self.reserve_pct:
+                # Raised only here, with grid charge off; the caller keeps it under the state of charge
+                out.append((self.stop_discharge_ids[1], cmd.floor_pct))
             out.append((self.charge_rate_id, ("min", MIN_SLEEP_CHARGE_PCT)))
             return out
         if cmd.priority == BATTERY_FIRST:
@@ -232,10 +244,12 @@ class InverterControl:
         return out
 
     def release_steps(self) -> list[tuple[str, Any]]:
-        """Hand the inverter back: the planner's slot off and grid charge off (and the
+        """Hand the inverter back: the planner's slot off, grid charge off and the on-grid stop
+        level down to the reserve (and the
         discharge rate back to 100 % if a manual stop set it to 0, and the charge rate up to a
         level where the battery can fall asleep)."""
-        out = [(self.slot_ids(self.slot)["enabled"], "off"), (self.grid_charge_id, "Disabled")]
+        out = [(self.slot_ids(self.slot)["enabled"], "off"), (self.grid_charge_id, "Disabled"),
+               (self.stop_discharge_ids[1], ("max", self.reserve_pct))]
         if self.store.get("paused"):
             out.append((self.discharge_rate_id, LOAD_FIRST_DISCHARGE_PCT))
         out.append((self.charge_rate_id, ("min", MIN_SLEEP_CHARGE_PCT)))
@@ -250,6 +264,8 @@ class InverterControl:
         elif self.error is None:
             # A manual stop leaves 0 % behind; remember it so it is set back when the stop ends
             self.store["paused"] = cmd.discharge_pct == 0
+            if (cmd.floor_pct or 0) > self.reserve_pct:
+                self.store["owned"] = True   # the raised stop level must be handed back too
         return written
 
     async def async_set_rate(self, pct: int) -> list[str]:

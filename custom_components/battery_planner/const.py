@@ -2,7 +2,7 @@
 
 DOMAIN = "battery_planner"
 NAME = "Batteriplanerare"
-VERSION = "0.26.0"
+VERSION = "0.27.0"
 
 CONF_PRICE_ENTITY = "price_entity"
 CONF_SELL_ENTITY = "sell_entity"
@@ -13,6 +13,7 @@ CONF_BATT_IN_ENTITY = "battery_energy_in_entity"
 CONF_BATT_OUT_ENTITY = "battery_energy_out_entity"
 CONF_CAPACITY = "capacity_kwh"
 CONF_MIN_SOC = "min_soc_pct"
+CONF_RESERVE_BUFFER = "reserve_buffer_pct"   # control mode: stop discharging this much above the reserve
 CONF_MAX_CHARGE = "max_charge_kw"
 CONF_MAX_DISCHARGE = "max_discharge_kw"
 CONF_EFFICIENCY = "roundtrip_efficiency_pct"
@@ -73,6 +74,7 @@ MODES = [MODE_SHADOW]
 DEFAULTS = {
     CONF_CAPACITY: 23.04,
     CONF_MIN_SOC: 10,
+    CONF_RESERVE_BUFFER: 3,
     CONF_MAX_CHARGE: 10.0,
     CONF_MAX_DISCHARGE: 10.0,
     CONF_EFFICIENCY: 90,

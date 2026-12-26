@@ -364,11 +364,11 @@ async def test_manual_stop_uses_the_on_grid_stop_level(hass):
     hass.states.async_set(on_grid, "36")
     assert coord._manual(Command()).hold_stop_pct == 36            # fixed while stopped
 
-    # Back to the plan: the stop level goes back to the reserve
+    # Back to the plan: the stop level goes back to the reserve plus the buffer
     svc = _services(hass)
     await coord.async_set_manual(None)
     await hass.async_block_till_done()
-    assert _calls(svc)[on_grid] == 10
+    assert _calls(svc)[on_grid] == 13
 
 
 async def test_save_cheap_holds_kept_energy_in_every_mode(hass):
@@ -773,7 +773,8 @@ async def test_virtual_battery_follows_the_real_one_in_control_mode(hass):
     hass.states.async_set("sensor.soc", "50")
     await coord.async_refresh()
     assert coord.state["soc"] == 15.0
-    assert coord.state["stock"]["kwh"] == 12.0 and abs(coord.state["stock"]["value"] - 24.0) < 1e-9
+    assert coord.state["stock"]["kwh"] == pytest.approx(11.1)      # over the reserve plus the 3 % buffer
+    assert coord.state["stock"]["value"] == pytest.approx(22.2)
 
 
 async def _reward_setup(hass):
@@ -888,3 +889,64 @@ async def test_grid_reward_writes_nothing_in_shadow_mode(hass):
     hass.states.async_set("binary_sensor.reward", "on")
     await hass.async_block_till_done()
     assert not coord._resting and not _calls(svc)
+
+
+async def _buffer_setup(hass, mode=CONTROL_GRID_CHARGE, **options):
+    hass.states.async_set("sensor.soc", "40")
+    entry, _svc = await _setup(hass, mode)
+    hass.config_entries.async_update_entry(entry, options={**entry.data, "soc_entity": "sensor.soc", **options})
+    await hass.async_block_till_done()
+    return entry, hass.data[DOMAIN][entry.entry_id]
+
+
+async def test_stops_above_the_reserve_and_follows_the_battery_down(hass):
+    """The inverter's own use in the morning must not bring the battery under the stop level."""
+    _entry, coord = await _buffer_setup(hass)
+    assert coord.params.min_soc == pytest.approx(0.13)       # the plan does not count on the buffer
+    levels = []
+    for soc in ("40", "13", "13", "0", "12", "11", "10", "9", "11", "13", "14"):
+        hass.states.async_set("sensor.soc", soc)
+        levels.append(coord._floor_pct())
+    #         40  13  13  0   12  11  10  9   11  13  14
+    assert levels == [13, 13, 13, 13, 11, 11, 10, 10, 10, 10, 13]
+
+    on_grid = f"number.{P}_grid_first_stop_discharge_on_grid"
+    _inverter(hass)
+    for soc, state, expected in (("14", "10", 13), ("13", "13", None), ("12", "13", 11), ("9", "11", 10)):
+        hass.states.async_set("sensor.soc", soc)
+        hass.states.async_set(on_grid, state)
+        svc = _services(hass)
+        await coord._async_control()
+        assert _calls(svc).get(on_grid) == expected
+
+
+async def test_reserve_buffer_off(hass):
+    _entry, coord = await _buffer_setup(hass, reserve_buffer_pct=0)
+    assert coord._floor_pct() is None and coord.params.min_soc == pytest.approx(0.10)
+
+
+async def test_reserve_buffer_does_nothing_in_shadow_mode(hass):
+    _entry, coord = await _buffer_setup(hass, mode="av")
+    assert coord._floor_pct() is None and coord.params.min_soc == pytest.approx(0.10)
+
+
+async def test_raised_stop_level_order_and_release(hass):
+    _inverter(hass)
+    store = {}
+    on_grid = f"number.{P}_grid_first_stop_discharge_on_grid"
+    ctl = InverterControl(hass, P, 1, CONTROL_FULL, 10, store)
+    steps = ctl.steps(Command(floor_pct=13))
+    assert steps.index((f"select.{P}_battery_first_grid_charge", "Disabled")) < steps.index((on_grid, 13))
+    # Never raised in Grid first, lowered to the reserve while charging
+    assert (on_grid, ("max", 13)) in ctl.steps(Command(GRID_FIRST, "15:00", "17:00", discharge_pct=0, floor_pct=13))
+    assert (on_grid, ("max", 10)) in ctl.steps(Command(BATTERY_FIRST, "02:00", "05:00", 30, 60, floor_pct=13))
+    # A hold's own level wins
+    assert [v for e, v in ctl.steps(Command(hold_stop_pct=45, floor_pct=13)) if e == on_grid] == [45]
+
+    svc = _services(hass)
+    await ctl.async_apply(Command(floor_pct=13))
+    assert _calls(svc)[on_grid] == 13 and store["owned"] is True
+    hass.states.async_set(on_grid, "13")
+    svc = _services(hass)
+    await ctl.async_release()
+    assert _calls(svc)[on_grid] == 10 and store["owned"] is False
