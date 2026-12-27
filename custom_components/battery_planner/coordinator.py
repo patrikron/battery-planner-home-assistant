@@ -63,6 +63,9 @@ LATE_REASON = "laddar vidare, batteriet blev inte fullt"
 EARLY_H = 3              # start at most this long before the plan's charge when now is dearer
 EARLY_MIN_KWH = 1.0      # less than this left to charge is not worth starting for
 EARLY_MIN_KW = 1.0       # nor less room than this
+TOP_REASON = "laddar det sista till 100 %"
+TOP_MAX_MIN = 60         # go on at most this long after the plan's charge; the last % goes slowly
+TOP_KW = 1.0             # the battery limits the power itself near full
 GOAL_KEEP_H = 12         # keep charging towards the plan's level this long after it was set
 REWARD_START_S = 180   # time for the car to start after the grid service turned on
 REWARD_REASON = "vilar medan Grid Rewards laddar bilen"
@@ -127,6 +130,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.guard: PhaseGuard | None = None
         self.control: InverterControl | None = None
         self._command: Command | None = None
+        self._full_charge = None                 # when a grid charge to 100 % was last commanded
         self._active_reason = ""                 # reason of the command last sent to the inverter
         self._unsub_reward = None
         self._resting = False                    # the battery rests for a grid service session
@@ -410,6 +414,8 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not change and not filling and not self._resting:
             extra = self._charge_around_plan(self._make_command(True))
             change = (reason in (EARLY_REASON, LATE_REASON)) != (extra.reason in (EARLY_REASON, LATE_REASON))
+            if reason == TOP_REASON and self._top_up(Command()).reason != TOP_REASON:
+                change = True   # full (or out of time): hold it there
         if change:
             await self._async_control()
             if self.data is not None:
@@ -874,6 +880,40 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _uses_battery(r: dict) -> bool:
         return float(r.get("to_load", 0) or 0) + float(r.get("to_grid", 0) or 0) > 0.05
 
+    def _top_up(self, cmd: Command) -> Command:
+        """The plan's charge to 100 % is over but the last percent is missing. The rest is too
+        small for the plan (under MIN_GRID_KWH) and for "goes on after the plan" (EARLY_MIN_KWH),
+        so finish it here while the plan lets the battery stand still."""
+        still = cmd.priority == LOAD_FIRST or (cmd.priority == GRID_FIRST and cmd.discharge_pct == 0)
+        if not still or self.manual not in (None, "charge") or self._full_charge is None:
+            return cmd
+        if dt_util.utcnow() - self._full_charge > timedelta(minutes=TOP_MAX_MIN):
+            return cmd
+        now, soc, bp = dt_util.now(), self.real_soc_pct(), self.params
+        rows = self._rows_left(now)
+        if soc is None or soc >= 100 or not rows or rows[0][0] > now:
+            return cmd
+        if 100 - soc > 100 * EARLY_MIN_KWH / max(1.0, bp.capacity_kwh):
+            return cmd
+        cur = rows[0][1]
+        if self._uses_battery(cur) or float(cur.get("solar_charge", 0) or 0) > 0.05:
+            return cmd
+        start = now.replace(minute=now.minute - now.minute % 15, second=0, microsecond=0)
+        end = now.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+        kw = min(TOP_KW, bp.max_charge_kw, self.charge_full_kw)
+        return Command(
+            BATTERY_FIRST, start.strftime("%H:%M"), "23:59" if end.date() != start.date() else end.strftime("%H:%M"),
+            charge_pct=int(max(1, min(100, math.ceil(100 * kw / max(0.1, self.charge_full_kw))))),
+            stop_pct=100, charge_kw=round(kw, 2), reason=TOP_REASON,
+        )
+
+    @staticmethod
+    def _hold_pct(soc: float) -> int:
+        """The on-grid stop level that holds the battery at ``soc``: 1 % under it, because a level
+        at or above the state of charge makes the inverter charge from the grid. A full battery
+        has nothing left to charge, so it is held at 100 %."""
+        return 100 if soc >= 100 else int(soc) - 1
+
     def _charge_around_plan(self, cmd: Command) -> Command:
         """The plan lets the battery stand still this hour. Charge anyway in the room under the fuse
         - before the plan's charge, when this hour is at most "charge ahead" kr dearer and the
@@ -999,6 +1039,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             cmd = self._wake_after_hold(cmd)
             cmd = self._fill_while_car_pauses(cmd)
             cmd = self._charge_around_plan(cmd)
+            cmd = self._top_up(cmd)
             if planned or cmd.reason == EARLY_REASON:
                 self._note_goal()
             cmd = self._charge_ahead(cmd)
@@ -1007,6 +1048,8 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self.guard is not None:
             self.guard.ease_in(self._wanted_kw() or 0.0)
         if cmd.priority == BATTERY_FIRST:
+            if (cmd.stop_pct or 0) >= 100 and cmd.charge_kw > 0.05 and cmd.reason != TOP_REASON:
+                self._full_charge = dt_util.utcnow()
             # The battery may charge here during a block the plan holds (the car's room): the next
             # hold starts from the new state of charge, not from the level before the charge
             self.state.pop("save_hold", None)
@@ -1023,7 +1066,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     def _manual(self, cmd: Command) -> Command:
         """Stop: Load first with the on-grid stop level 1 % under the state of charge when the
-        button was pressed, so the battery stops there and the inverter can fall asleep (with
+        button was pressed (100 % when full), so the battery stops there and the inverter can fall asleep (with
         discharge rate 0 % it stood still but stayed awake). Without a real state of charge it
         falls back to 0 %. Use: Load first with 100 % (the battery covers the house). A planned
         grid charge ends the override, so the new energy is used as the plan says."""
@@ -1189,7 +1232,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             soc = self.real_soc_pct()
             if soc is not None:
                 # Fixed for the whole stop, otherwise it would follow the state of charge down
-                self.state["control"]["manual_pct"] = max(int(round(float(self._opt(CONF_MIN_SOC)))), int(soc) - 1)
+                self.state["control"]["manual_pct"] = max(int(round(float(self._opt(CONF_MIN_SOC)))), self._hold_pct(soc))
         self.state.pop("sleep_hold", None)
         await self._save()
         await self.async_refresh()   # plans the current hour as the button says, then writes it
@@ -1220,7 +1263,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             reserve = float(self._opt(CONF_MIN_SOC))
             if soc is None or soc - 1 <= reserve:
                 return cmd   # no real state of charge, or nothing to hold above the reserve
-            pct = int(soc) - 1
+            pct = self._hold_pct(soc)
             self.state["sleep_hold"] = {"key": key, "pct": pct}
         return Command(hold_stop_pct=pct, reason=f"sparar batteriet i viloläge (stopp {pct} %)")
 
@@ -1302,7 +1345,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             reserve = float(self._opt(CONF_MIN_SOC))
             if soc is None or soc - 1 <= reserve:
                 return cmd
-            pct = int(soc) - 1
+            pct = self._hold_pct(soc)
             self.state["save_hold"] = {"key": key, "pct": pct}
         return Command(hold_stop_pct=pct, reason=f"sparar billig el till senare (stopp {pct} %)")
 
