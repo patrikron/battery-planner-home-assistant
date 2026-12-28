@@ -401,6 +401,53 @@ async def test_save_cheap_holds_kept_energy_in_every_mode(hass):
     assert coord._save_hold(Command(reason="ingen nätladdning")).hold_stop_pct == 80
 
 
+@pytest.fixture
+def _load_history():
+    """1 kWh per hour in the house, also after the entry is loaded again."""
+    now_h = dt_util.now().replace(minute=0, second=0, microsecond=0)
+    hist = {now_h - timedelta(hours=i): {"imp": 1.0, "exp": 0.0, "heat": 0.0, "out": None, "fire": None}
+            for i in range(1, 24 * 28)}
+    with patch("custom_components.battery_planner.coordinator.BatteryPlannerCoordinator._history", return_value=hist):
+        yield
+
+
+async def _held_at_97(hass):
+    """The plan keeps the battery for later, held with the on-grid stop level 96 %."""
+    entry, _svc = await _setup(hass, CONTROL_GRID_CHARGE)
+    hass.states.async_set("sensor.soc", "97")
+    hass.config_entries.async_update_entry(entry, options={**entry.data, "save_cheap": True, "min_grid_gain_kr": 1000,
+                                                           "soc_entity": "sensor.soc"})
+    await hass.async_block_till_done()
+    coord = hass.data[DOMAIN][entry.entry_id]
+    await coord.async_refresh()
+    await hass.async_block_till_done()
+    assert coord._command.hold_stop_pct == 96
+    hass.states.async_set(f"number.{P}_grid_first_stop_discharge_on_grid", "96")
+    return coord
+
+
+async def test_short_zero_state_of_charge_does_not_let_go_of_the_hold(hass, _load_history):
+    """The inverter reports 0 % for some seconds when it restarts, and a plan can be made just then."""
+    on_grid = f"number.{P}_grid_first_stop_discharge_on_grid"
+    coord = await _held_at_97(hass)
+    hass.states.async_set("sensor.soc", "0")
+    svc = _services(hass)
+    await coord.async_refresh()
+    await hass.async_block_till_done()
+    assert on_grid not in _calls(svc)
+    assert coord._command.hold_stop_pct == 96
+    assert hass.states.get("sensor.batteriplanerare_plan").attributes["riktig_laddniva"] == 97
+
+
+async def test_zero_state_of_charge_that_lasts_is_believed(hass, freezer, _load_history):
+    coord = await _held_at_97(hass)
+    hass.states.async_set("sensor.soc", "0")
+    freezer.tick(timedelta(seconds=599))
+    assert coord.real_soc_pct() == 97
+    freezer.tick(timedelta(seconds=2))
+    assert coord.real_soc_pct() == 0
+
+
 async def test_charge_cheap_button_fills_the_battery(hass):
     entry, _svc = await _setup(hass, CONTROL_GRID_CHARGE)
     coord = hass.data[DOMAIN][entry.entry_id]
