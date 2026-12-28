@@ -33,7 +33,7 @@ from .const import (
     HIGH_SOC, HOLD_COST, CONF_SPARE_HEAT_KW, CONF_SPARE_BUFFER, SPARE_OFF_HOURS,
     CONF_SOC_ENTITY, CONF_BATT_IN_ENTITY, CONF_BATT_OUT_ENTITY,
     CONF_PHASE_ENTITIES, CONF_PHASE_MARGIN, GUARD_HOLD_S, GUARD_MIN_RAISE_PCT, GUARD_RECOVER_S, GUARD_STEP_PCT, PHASE_CHECK_S, PHASE_STALE_S, STALE_IMBALANCE,
-    WAKE_CHECK_S, WAKE_MAX_S, SOC_KEEP_H, WAKE_STALE_S, WAKE_VOLTAGE_V, CAR_MIN_KWH, CAR_REPLAN_S, CAR_SILENT_S, CAR_WINDOW_S,
+    WAKE_CHECK_S, WAKE_MAX_S, SOC_KEEP_H, SOC_ZERO_S, WAKE_STALE_S, WAKE_VOLTAGE_V, CAR_MIN_KWH, CAR_REPLAN_S, CAR_SILENT_S, CAR_WINDOW_S,
     CONF_GRID_REWARD_ENTITY,
     FILL_CHECK_S, FILL_MARGIN_KW, FILL_MIN_KW,
     CONF_CONTROL_MODE, CONF_CONTROL_SLOT, CONF_INVERTER_PREFIX, CONF_CHARGE_FULL_KW, CONF_BATT_POWER_ENTITY,
@@ -183,11 +183,19 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         In deep sleep the battery reports nothing (unknown) but its charge does not change, so
         the last known value is used for up to SOC_KEEP_H hours. Without it the card and the
         plan fell back to the virtual battery while the real one slept.
+
+        The same goes for 0 % during the first SOC_ZERO_S seconds: the inverter reports 0 for up
+        to about 40 s when it restarts. A plan made in that moment took the battery for empty and
+        let go of a hold until the next plan, 15 min later.
         """
         if not self._opt(CONF_SOC_ENTITY):
             return None
         pct = self._float_state(self._opt(CONF_SOC_ENTITY))
         now = dt_util.now()
+        if pct is not None and pct <= 0:
+            st = self.hass.states.get(self._opt(CONF_SOC_ENTITY))
+            if (dt_util.utcnow() - st.last_changed).total_seconds() < SOC_ZERO_S:
+                pct = None
         if pct is not None:
             self.state["last_soc"] = {"pct": pct, "t": now.isoformat()}
             return pct

@@ -2,7 +2,7 @@
 
 DOMAIN = "battery_planner"
 NAME = "Batteriplanerare"
-VERSION = "0.28.2"
+VERSION = "0.28.3"
 
 CONF_PRICE_ENTITY = "price_entity"
 CONF_SELL_ENTITY = "sell_entity"
@@ -126,6 +126,7 @@ WAKE_VOLTAGE_V = 50.0    # battery voltage under this = disconnected in standby 
 WAKE_STALE_S = 180       # or its power has not reported for this long
 WAKE_MAX_S = 120         # "Använd batteriet" wakes it with Battery first for at most this long
 SOC_KEEP_H = 24          # the last known real state of charge is used this long while the battery sleeps (unknown)
+SOC_ZERO_S = 600         # a state of charge of 0 % is taken for a restart of the inverter until it has lasted this long
 CAR_WINDOW_S = 600       # the car charges when its meter rose CAR_MIN_KWH within this window
 CAR_MIN_KWH = 0.1
 CAR_SILENT_S = 90        # during a grid service: the car stopped when its meter is silent this long (or 3 x its usual interval)
