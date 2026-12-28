@@ -12,7 +12,7 @@ from typing import Any
 from homeassistant.components.recorder import get_instance
 from homeassistant.components.recorder.statistics import statistics_during_period
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import (
     async_call_later, async_track_state_change_event, async_track_time_change, async_track_time_interval,
@@ -235,6 +235,9 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     # ---------- persistence ----------
     async def async_load(self) -> None:
         self.state = await self._store.async_load() or {}
+        today = dt_util.now().date().isoformat()
+        if self.guard is not None and (saved := self.state.get("guard_days", {}).get(today)):
+            self.guard.restore_day(today, saved)
         self.state.setdefault("soc", self.params.lo)
         self.state.setdefault("savings", {})          # "YYYY-MM-DD" -> kr
         self.state.setdefault("correction", {})       # "hour" -> factor
@@ -305,6 +308,10 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def _save(self) -> None:
         await self._store.async_save(self.state)
+
+    async def async_save_on_stop(self, _event: Event | None = None) -> None:
+        """Save what has changed since the last plan, before Home Assistant stops or the entry unloads."""
+        await self._save()
 
     @callback
     def async_shutdown_listeners(self) -> None:
