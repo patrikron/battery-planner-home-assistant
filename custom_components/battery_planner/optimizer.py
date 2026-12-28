@@ -13,9 +13,11 @@ horizon it chooses the next state of charge so that the total electricity cost
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field, replace
 
 INF_CAP = float("inf")
+NIGHT_H = 7    # the night a refill is guessed from: 00-07
 
 
 @dataclass
@@ -81,6 +83,8 @@ class PlanResult:
     grid_run: bool = False          # under the limit, but a charge that has begun may finish
     use_skipped: list = field(default_factory=list)   # days the battery is kept: using it gained too little
     use_alt: dict = field(default_factory=dict)        # day -> the plan's hours had the battery been used that day
+
+    refill_used: bool = False       # stored energy was valued at what filling the battery again is guessed to cost
 
     @property
     def saving(self) -> float:
@@ -181,6 +185,47 @@ def saved_value(typical_price: float, bp: BatteryParams) -> float:
     """Value (kr/kWh stored) of energy kept for later ("Spara billig el"): it will replace a purchase
     at the typical price, minus the discharge loss and the wear."""
     return max(0.0, (typical_price - bp.wear_cost) * bp.eff_discharge)
+
+
+def refill_price(prices, need_kwh: float, room_kwh: float):
+    """Guess what filling the battery costs after the known prices (kr per kWh bought): the same as
+    the last night whose prices are known, in as many of its cheapest hours as the charge takes.
+
+    ``prices`` is hour start (local) -> buy price, ``need_kwh`` what a full charge draws from the
+    grid and ``room_kwh`` what an hour allows. Returns (price, date, hours), or None without a
+    whole known night (00-07).
+    """
+    nights: dict = {}
+    for t, p in prices.items():
+        if t.hour < NIGHT_H:
+            nights.setdefault(t.date(), []).append(p)
+    whole = [d for d, ps in nights.items() if len(ps) >= NIGHT_H - 1]   # one hour is missing when summer time starts
+    if not whole or need_kwh <= 0:
+        return None
+    day = max(whole)
+    cheap = sorted(nights[day])
+    n = min(len(cheap), max(1, math.ceil(need_kwh / max(0.1, room_kwh) - 1e-9)))
+    return sum(cheap[:n]) / n, day, n
+
+
+def optimize_refill(price, sell, load, surplus, grid_room, soc0: float, bp: BatteryParams,
+                    terminal_value: float, refill_value: float | None = None, **kw) -> PlanResult:
+    """``optimize()``, but energy already in the battery is worth no more than filling it again.
+
+    ``refill_value``: what a stored kWh is guessed to cost the next night (kr per kWh stored).
+    Only a plan that buys nothing is made again with it, so the guess decides when stored energy
+    is used and never how much is charged: a cheap night must still fill the battery for a dearer
+    day, and in a backtest on 38 days a guess that also held back charging lost money.
+    """
+    plan = optimize(price, sell, load, surplus, grid_room, soc0, bp, terminal_value, **kw)
+    if refill_value is None or refill_value >= terminal_value or any(hp.grid_charge > 0.05 for hp in plan.hours):
+        return plan
+    again = optimize(price, sell, load, surplus, grid_room, soc0, bp, refill_value, **kw)
+    again.refill_used = True
+    if not any(hp.to_load + hp.to_grid > 0.05 for hp in again.hours):
+        # Still kept: a charge left out by "Minsta vinst" in the first plan is still the reason to show
+        again.grid_gain, again.grid_skipped = plan.grid_gain, plan.grid_skipped
+    return again
 
 
 def optimize(price, sell, load, surplus, grid_room, soc0: float, bp: BatteryParams,

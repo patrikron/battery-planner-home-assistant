@@ -17,7 +17,7 @@
  * type: custom:battery-planner-health-card     solprognosens källa och batteriets slitage
  * entity: sensor.batteriplanerare_plan   (valfri, standard)
  */
-const CARD_VERSION = "0.28.3";
+const CARD_VERSION = "0.29.0";
 
 const C = {
   bg: "var(--ha-card-background, var(--card-background-color, #14161b))",
@@ -391,8 +391,8 @@ class BatteryPlannerCard extends HTMLElement {
         ${view === "history" ? "" : view === "tomorrow"
           ? (tom.length && tomFc !== undefined && tomFc !== null
             ? `<div class="next link" data-saving="imorgon" role="button" tabindex="0" title="Tryck för detaljer: det planen räknar med att spara imorgon, bokfört som en vanlig dag"><ha-icon icon="mdi:piggy-bank-outline"></ha-icon>Beräknad besparing imorgon: <b>${fmtKr(tomFc)}</b><ha-icon class="chev" icon="mdi:information-outline"></ha-icon></div>`
-            : "") + this._gridGain(st.attributes.natladdning_vinst) + this._daySchedule(tom)
-          : `<div class="next"><ha-icon icon="mdi:clock-outline"></ha-icon>${nextEventText(plan)}</div>${this._gridGain(st.attributes.natladdning_vinst)}`}
+            : "") + this._gridGain(st.attributes.natladdning_vinst) + this._refill(st.attributes.pafyllning) + this._daySchedule(tom)
+          : `<div class="next"><ha-icon icon="mdi:clock-outline"></ha-icon>${nextEventText(plan)}</div>${this._gridGain(st.attributes.natladdning_vinst)}${this._refill(st.attributes.pafyllning)}`}
         ${c.show_inverter && view === "next" ? this._inverterAlerts(st.attributes.styrning) : ""}
         ${c.show_controls ? this._manualButtons() : ""}
         ${this._more(view, `
@@ -682,6 +682,12 @@ class BatteryPlannerCard extends HTMLElement {
       return `<div class="fc gain" title="Att använda batteriet den dagen hade gett mindre än gränsen under Konfigurera, så elen sparas">Batteriet sparas ${day}: det hade gett ${fmtKr(d.vinst)}, gränsen är ${fmtKr(g.grans)}</div>`;
     }).join("");
     return grid + kept;
+  }
+
+  // Stored energy is used because filling the battery again is guessed to be cheap
+  _refill(r) {
+    if (!r || !r.anvands) return "";
+    return `<div class="fc gain" title="Gissning: nästa natt kostar som de ${r.timmar} billigaste timmarna den senaste natten med kända priser. Den används bara tills nattens riktiga priser kommer">Räknar med att fylla på igen för ca ${r.pris.toLocaleString("sv-SE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} kr/kWh</div>`;
   }
 
   _daySchedule(rows, title, idleTxt) {
