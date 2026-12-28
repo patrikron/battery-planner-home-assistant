@@ -51,7 +51,8 @@ from .forecast import (
     hours_since_fire, learn_fire_factors, typical_fire_hours, update_correction,
 )
 from .optimizer import (
-    BatteryParams, HourPlan, PlanResult, apply_hour, default_terminal_value, expected_saving, saved_value, hour_idle, manual_hour, optimize, sell_hour, spare_energy,
+    NIGHT_H, BatteryParams, HourPlan, PlanResult, apply_hour, default_terminal_value, expected_saving, saved_value, hour_idle, manual_hour, optimize, optimize_refill,
+    refill_price, sell_hour, spare_energy,
     idle_cost, real_stock_step, stock_step, without_battery,
 )
 from .phase_guard import PhaseGuard, imbalance_factors, kw_to_phase_a, phase_a_to_kw, room_kwh
@@ -1266,6 +1267,13 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             tv = max(tv, saved_value(typ, bp))
         return tv
 
+    def _refill(self, prices, horizon, load, bp: BatteryParams):
+        """What filling the battery the first night after the known prices is guessed to cost, see
+        ``refill_price()``. The room in an hour is what the fuse leaves in the nights ahead."""
+        rooms = [self.grid_room(t, l) for t, l in zip(horizon, load) if t.hour < NIGHT_H]
+        room = sorted(rooms)[len(rooms) // 2] if rooms else bp.max_charge_kw
+        return refill_price(prices, (bp.hi - bp.lo) / bp.eff_charge, min(bp.max_charge_kw, room))
+
     def _save_hold(self, cmd: Command) -> Command:
         """With "Spara billig el", hold the energy the plan keeps for later with Load first and the
         on-grid stop level just under the state of charge, so the battery does not cover the house
@@ -1688,6 +1696,9 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if manual in ("stop", "use") or self.sell_now_active:
             self.state.pop("grid_run", None)   # the user ended the charge
         run_grid = self._run_grid(horizon, price, bp)
+        # Energy already stored is worth no more than filling the battery again the next night
+        refill = self._refill(prices, horizon, load, bp) if self._opt(CONF_SAVE_CHEAP) and manual != "charge" else None
+        refill_value = refill[0] / bp.eff_charge if refill else None
         result = None
         if manual == "charge":
             # The plan fills the battery in the cheapest known hours and keeps the energy
@@ -1698,8 +1709,8 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if manual and manual != "charge":
             # A planned grid charge ends "Stoppa"/"Använd batteriet", so the new energy is used as planned
             result = await self.hass.async_add_executor_job(
-                partial(optimize, price, sell, load, surplus, room, soc_now, bp, tv, days=days, run_days=run_days,
-                        awake_now=awake_now, run_grid=run_grid)
+                partial(optimize_refill, price, sell, load, surplus, room, soc_now, bp, tv,
+                        refill_value=refill_value, days=days, run_days=run_days, awake_now=awake_now, run_grid=run_grid)
             )
             if result.hours and result.hours[0].grid_charge >= MIN_GRID_KWH:
                 self.state["control"]["manual"] = None
@@ -1717,21 +1728,21 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 share = float(self.state["sell_now"].get("share", 1.0))
                 first = sell_hour(soc_now, price[0], sell[0], load[0], surplus[0], bp, share)
             rest = await self.hass.async_add_executor_job(
-                partial(optimize, price[1:], sell[1:], load[1:], surplus[1:], room[1:], first.soc_end, bp, tv,
-                        days=days[1:] if days else None, run_days=run_days,
+                partial(optimize_refill, price[1:], sell[1:], load[1:], surplus[1:], room[1:], first.soc_end, bp, tv,
+                        refill_value=refill_value, days=days[1:] if days else None, run_days=run_days,
                         awake_now=first.action != "idle",
                         run_grid=run_grid[1:] if run_grid else None)
             )
             for k, hp in enumerate(rest.hours, start=1):
                 hp.index = k
             result = PlanResult([first, *rest.hours], first.cost + rest.total_cost,
-                                first.cost_without + rest.total_cost_without)
+                                first.cost_without + rest.total_cost_without, refill_used=rest.refill_used)
             if not manual:
                 bp = replace(bp, allow_export=True)  # so the expected saving counts the sale
         elif result is None:
             result = await self.hass.async_add_executor_job(
-                partial(optimize, price, sell, load, surplus, room, soc_now, bp, tv, days=days, run_days=run_days,
-                        awake_now=awake_now, run_grid=run_grid)
+                partial(optimize_refill, price, sell, load, surplus, room, soc_now, bp, tv,
+                        refill_value=refill_value, days=days, run_days=run_days, awake_now=awake_now, run_grid=run_grid)
             )
         resting = (self._reward_charging() and self.manual != "stop" and bool(result.hours)
                    and result.hours[0].to_load + result.hours[0].to_grid > 0.05)
@@ -1739,8 +1750,8 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # The battery rests this hour; plan the rest of the horizon with what it keeps
             first = manual_hour(soc_now, price[0], sell[0], load[0], surplus[0], bp, False)
             rest = await self.hass.async_add_executor_job(
-                partial(optimize, price[1:], sell[1:], load[1:], surplus[1:], room[1:], first.soc_end, bp, tv,
-                        days=days[1:] if days else None, run_days=run_days,
+                partial(optimize_refill, price[1:], sell[1:], load[1:], surplus[1:], room[1:], first.soc_end, bp, tv,
+                        refill_value=refill_value, days=days[1:] if days else None, run_days=run_days,
                         awake_now=first.action != "idle",
                         run_grid=run_grid[1:] if run_grid else None)
             )
@@ -1748,6 +1759,10 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 hp.index = k
             result = replace(rest, hours=[first, *rest.hours], total_cost=first.cost + rest.total_cost,
                              total_cost_without=first.cost_without + rest.total_cost_without)
+        self._refill_info = None if refill is None else {
+            "pris": round(refill[0], 3), "natt": refill[1].isoformat(), "timmar": refill[2],
+            "anvands": result.refill_used and any(hp.to_load + hp.to_grid > 0.05 for hp in result.hours),
+        }
         if not by_hand:
             self._note_grid_run(price, result, bp)
         if days and not by_hand:
@@ -2234,6 +2249,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # today passed the limit and is allowed to finish
                 "kors_klart": bool(self._run_days(today, self.params)),
             },
+            "refill": getattr(self, "_refill_info", None),
             "saving_tomorrow_fc": None if getattr(self, "_saving_tomorrow", None) is None
             else round(self._saving_tomorrow, 2),
             "sell_now": self.sell_now_active,
