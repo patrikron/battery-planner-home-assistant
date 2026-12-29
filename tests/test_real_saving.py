@@ -272,3 +272,71 @@ async def test_planned_saving_keeps_the_cost_of_energy_left_in_the_battery(hass,
     data = await plan([4.0] * 24, 0.0, {"soc": 12.0, "stock": {"kwh": 10.0, "value": 30.0}})
     assert abs(sum(r["to_load"] for r in data["plan"]) - 10) < 0.3
     assert abs(data["planned_saving"] - 10.0) < 0.3
+
+
+async def test_estimate_pays_for_energy_charged_outside_the_plan(hass, freezer):
+    """The virtual battery never booked this charge, so its own stock says the energy was free."""
+    freezer.move_to(dt_util.start_of_local_day() + timedelta(hours=12, minutes=1))
+    day = dt_util.now().date().isoformat()
+    state = {"soc": 9.0, "stock": {"kwh": 8.0, "value": 0.0}, "real_stock": {"kwh": 8.0, "value": 8.0},
+             "savings": {day: 5.0}, "days": {day: {"real": 2.0}}}
+    c = _coord(hass, control_mode="natladdning", battery_energy_in_entity="sensor.bin",
+               battery_energy_out_entity="sensor.bout")
+    await _load(c, state)
+    stock = c.state["stock"]
+    hass.states.async_set("sensor.soc", "90")
+    c._sync_virtual(3.0, 1.0)
+    assert stock == {"kwh": 8.0, "value": 8.0}
+    hass.states.async_set("sensor.soc", "50")                    # half is used: half the cost is left
+    c._sync_virtual(3.0, 1.0)
+    assert abs(stock["kwh"] - 4.0) < 1e-9 and abs(stock["value"] - 4.0) < 1e-9
+    hass.states.async_set("sensor.soc", "100")                   # 1 kWh more, not booked yet
+    c._sync_virtual(3.0, 1.0)
+    assert abs(stock["value"] - 11.0) < 1e-9
+    c._sync_virtual(3.0, 1.0, 2.0)                                # the same from solar surplus
+    assert abs(stock["value"] - 9.0) < 1e-9
+    c.state["real_stock"] = {"kwh": 0.0, "value": 0.0}            # started from the reserve this hour
+    hass.states.async_set("sensor.soc", "30")
+    c._sync_virtual(3.0, 1.0)
+    assert abs(stock["value"] - 6.0) < 1e-9
+    # "Beräknat" goes on from the same figure as "Sparat idag"
+    c._saving_rest_today, c._saving_ahead = 1.0, 0.0
+    c.state["plan"] = []
+    out = c._summary(SimpleNamespace(grid_gain=None, use_skipped=[]))
+    c.async_shutdown_listeners()
+    assert out["real_saving_today"] == 2.0 and out["saving_today_fc"] == 3.0
+    assert out["saving_parts"]["idag"]["bokfort_kr"] == 2.0
+
+
+async def test_tomorrows_saving_is_after_the_charge_cost(hass, freezer):
+    """Full plan: a battery charged at 1 kr/kWh and used tomorrow at 4 kr saves 3 kr per kWh."""
+    mid = dt_util.start_of_local_day()
+    freezer.move_to(mid + timedelta(hours=21, minutes=2))
+
+    def raw(d, values):
+        return [{"start": (mid + timedelta(days=d, hours=h)).isoformat(),
+                 "end": (mid + timedelta(days=d, hours=h + 1)).isoformat(), "value": v} for h, v in enumerate(values)]
+
+    hass.states.async_set("sensor.price", "2", {"raw_today": raw(0, [2.0] * 24), "raw_tomorrow": raw(1, [2.0] * 12 + [4.0] * 12)})
+    hass.states.async_set("sensor.sell", "0", {"raw_today": raw(0, [0.0] * 24), "raw_tomorrow": raw(1, [0.0] * 24)})
+    hass.states.async_set("sensor.soc", "90")
+    hist = {mid + timedelta(hours=h): _row(1.0) for h in range(-24 * 27, 21)}
+    c = _coord(hass, price_entity="sensor.price", sell_entity="sensor.sell", grid_import_entity="sensor.imp",
+               grid_export_entity="sensor.exp", control_mode="natladdning", save_cheap=True,
+               battery_energy_in_entity="sensor.bin", battery_energy_out_entity="sensor.bout")
+
+    async def history():
+        return hist
+
+    c._history = history
+    c._terminal_value = lambda *_: 0.0
+    await _load(c, {"soc": 9.0, "stock": {"kwh": 8.0, "value": 0.0}, "real_stock": {"kwh": 8.0, "value": 8.0},
+                    "last_hour": (mid + timedelta(hours=20)).isoformat()})
+    data = await c._async_update_data()
+    c.async_shutdown_listeners()
+    p = data["saving_parts"]["imorgon"]
+    assert p["till_huset_kwh"] > 5
+    # 1 kr for every kWh taken out, on top of what charging tomorrow itself puts in
+    assert p["lager_kr"] < -4.9
+    assert abs(data["saving_tomorrow_fc"] - (p["till_huset_kr"] - p["natladdning_kr"] + p["lager_kr"]
+                                             - p["slitage_kr"] - p["egenforbrukning_kr"])) < 0.05

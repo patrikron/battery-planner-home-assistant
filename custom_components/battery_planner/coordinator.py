@@ -296,13 +296,19 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             kwh = max(0.0, float(self.state["soc"]) - lo)
         self.state["stock"] = {"kwh": kwh, "value": value}
 
-    def _sync_virtual(self) -> None:
+    def _sync_virtual(self, price: float = 0.0, sell: float = 0.0, surplus: float = 0.0) -> None:
         """In control mode the virtual battery follows the real one.
 
         The plan already starts from the real state of charge; the booking, the estimated
         saving and the card's "virtuellt" kept a battery of their own that drifted away (it
         did not know about stops, sleep or a car pausing). The stored energy keeps its average
         price, so the booking does not jump when the level is corrected.
+
+        With the real battery's energy measured, that price is what the real energy cost
+        (``real_stock``). The virtual battery only knows the charges it booked itself, so energy
+        charged outside its plan was free there, and using it looked like pure profit.
+        ``price``, ``sell`` and ``surplus`` are this hour's: energy that is not booked yet was
+        charged now, from the surplus if there is one.
         """
         if not self.controlling or (real := self.real_soc_kwh()) is None:
             return
@@ -311,6 +317,13 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.state["soc"] = real
         stock = self.state["stock"]
         kwh = max(0.0, real - bp.lo)
+        paid = self.state.get("real_stock")
+        if paid and self._opt(CONF_BATT_IN_ENTITY) and self._opt(CONF_BATT_OUT_ENTITY):
+            new = max(0.0, kwh - paid["kwh"])
+            left = min(1.0, kwh / paid["kwh"]) if paid["kwh"] > 1e-9 else 0.0
+            cost = max(0.0, sell if surplus > 0.05 else price) / bp.eff_charge
+            stock["kwh"], stock["value"] = kwh, paid["value"] * left + new * cost
+            return
         avg = stock["value"] / stock["kwh"] if stock["kwh"] > 1e-9 else 0.0
         stock["kwh"], stock["value"] = kwh, avg * kwh
 
@@ -1686,7 +1699,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "overskott_24h": round(sum(surplus[:24]), 1),
         }
 
-        self._sync_virtual()
+        self._sync_virtual(price[0], sell[0], surplus[0]) if horizon else self._sync_virtual()
         soc_now = soc_virtual = float(self.state["soc"])  # the booking follows the virtual battery
         if self.controlling and (real := self.real_soc_kwh()) is not None:
             soc_now = real  # control mode plans from the real battery
@@ -2216,6 +2229,9 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "dagar": len(sel),
             }
 
+        # What today has booked so far: the same figure as the card's "Sparat idag"
+        real_today = self._real_saving(days.get(today.isoformat(), {})) if self.controlling else None
+        booked = sav.get(today.isoformat(), 0.0) if real_today is None else real_today
         return {
             "scenarios": {
                 "idag": scen([k for k in days if k == today.isoformat()]),
@@ -2256,8 +2272,8 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "saving_tomorrow_fc": None if getattr(self, "_saving_tomorrow", None) is None
             else round(self._saving_tomorrow, 2),
             "sell_now": self.sell_now_active,
-            "saving_today_fc": round(sav.get(today.isoformat(), 0.0) + getattr(self, "_saving_rest_today", 0.0), 2),
-            "saving_parts": self._saving_breakdown(sav.get(today.isoformat(), 0.0)),
+            "saving_today_fc": round(booked + getattr(self, "_saving_rest_today", 0.0), 2),
+            "saving_parts": self._saving_breakdown(booked),
             "forecast_error_pct": err_pct,
             "correction": self.state["correction"],
             "heating": getattr(self, "_heat_info", {}),
