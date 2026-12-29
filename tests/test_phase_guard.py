@@ -87,6 +87,39 @@ def _raw(day_offset, values):
     return [{"start": (base + timedelta(hours=h)).isoformat(), "value": v} for h, v in enumerate(values)]
 
 
+def test_todays_statistics_continue_after_a_restart():
+    now = datetime(2026, 1, 1, 12)
+    g = PhaseGuard(16, 1, 10)
+    g.restore_day("2026-01-01", {"sankningar": 5, "begransad_min": 12.5, "forlorad_kwh": 1.5, "minsta_utrymme_kw": 1.0})
+    g.update(now, [3.0, 3.0, 3.0], 0.0)
+    assert g.day["sankningar"] == 5 and g.day["begransad_min"] == 12.5 and g.day["minsta_utrymme_kw"] == 1.0
+    assert g.day["over_utan_skydd_min"] == 0.0
+    g.update(now + timedelta(days=1), [3.0, 3.0, 3.0], 0.0)      # a new day starts from zero
+    assert g.day["sankningar"] == 0
+
+
+async def test_statistics_survive_a_reload(hass, hass_storage):
+    hass.states.async_set("sensor.price", "1", {"raw_today": _raw(0, [1.0] * 24), "raw_tomorrow": []})
+    for i in (1, 2, 3):
+        hass.states.async_set(f"sensor.fas{i}", "3")
+    entry = MockConfigEntry(domain=DOMAIN, data={
+        "price_entity": "sensor.price", "grid_import_entity": "sensor.imp", "grid_export_entity": "sensor.exp",
+        "main_fuse_a": 16, "phase_current_entities": ["sensor.fas1", "sensor.fas2", "sensor.fas3"],
+    })
+    entry.add_to_hass(hass)
+    with patch("custom_components.battery_planner.coordinator.BatteryPlannerCoordinator._history", return_value={}):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        old = hass.data[DOMAIN][entry.entry_id]
+        old._guard_step(dt_util.now(), [3.0, 3.0, 3.0])
+        old.guard.day["sankningar"] = 7
+        old._guard_step(dt_util.now(), [3.0, 3.0, 3.0])          # not saved by a new plan yet
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+        new = hass.data[DOMAIN][entry.entry_id]
+        assert new is not old and new.guard.day["sankningar"] == 7
+
+
 async def test_guard_in_home_assistant(hass):
     prices = [1.0] * 6 + [4.0] * 18
     hass.states.async_set("sensor.price", "3", {"raw_today": _raw(0, prices), "raw_tomorrow": _raw(1, prices)})

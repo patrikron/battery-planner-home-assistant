@@ -12,7 +12,7 @@ from typing import Any
 from homeassistant.components.recorder import get_instance
 from homeassistant.components.recorder.statistics import statistics_during_period
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import (
     async_call_later, async_track_state_change_event, async_track_time_change, async_track_time_interval,
@@ -33,7 +33,7 @@ from .const import (
     HIGH_SOC, HOLD_COST, CONF_SPARE_HEAT_KW, CONF_SPARE_BUFFER, SPARE_OFF_HOURS,
     CONF_SOC_ENTITY, CONF_BATT_IN_ENTITY, CONF_BATT_OUT_ENTITY,
     CONF_PHASE_ENTITIES, CONF_PHASE_MARGIN, GUARD_HOLD_S, GUARD_MIN_RAISE_PCT, GUARD_RECOVER_S, GUARD_STEP_PCT, PHASE_CHECK_S, PHASE_STALE_S, STALE_IMBALANCE,
-    WAKE_CHECK_S, WAKE_MAX_S, SOC_KEEP_H, WAKE_STALE_S, WAKE_VOLTAGE_V, CAR_MIN_KWH, CAR_REPLAN_S, CAR_SILENT_S, CAR_WINDOW_S,
+    WAKE_CHECK_S, WAKE_MAX_S, SOC_KEEP_H, SOC_ZERO_S, WAKE_STALE_S, WAKE_VOLTAGE_V, CAR_MIN_KWH, CAR_REPLAN_S, CAR_SILENT_S, CAR_WINDOW_S,
     CONF_GRID_REWARD_ENTITY,
     FILL_CHECK_S, FILL_MARGIN_KW, FILL_MIN_KW,
     CONF_CONTROL_MODE, CONF_CONTROL_SLOT, CONF_INVERTER_PREFIX, CONF_CHARGE_FULL_KW, CONF_BATT_POWER_ENTITY,
@@ -183,11 +183,19 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         In deep sleep the battery reports nothing (unknown) but its charge does not change, so
         the last known value is used for up to SOC_KEEP_H hours. Without it the card and the
         plan fell back to the virtual battery while the real one slept.
+
+        The same goes for 0 % during the first SOC_ZERO_S seconds: the inverter reports 0 for up
+        to about 40 s when it restarts. A plan made in that moment took the battery for empty and
+        let go of a hold until the next plan, 15 min later.
         """
         if not self._opt(CONF_SOC_ENTITY):
             return None
         pct = self._float_state(self._opt(CONF_SOC_ENTITY))
         now = dt_util.now()
+        if pct is not None and pct <= 0:
+            st = self.hass.states.get(self._opt(CONF_SOC_ENTITY))
+            if (dt_util.utcnow() - st.last_changed).total_seconds() < SOC_ZERO_S:
+                pct = None
         if pct is not None:
             self.state["last_soc"] = {"pct": pct, "t": now.isoformat()}
             return pct
@@ -235,6 +243,9 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     # ---------- persistence ----------
     async def async_load(self) -> None:
         self.state = await self._store.async_load() or {}
+        today = dt_util.now().date().isoformat()
+        if self.guard is not None and (saved := self.state.get("guard_days", {}).get(today)):
+            self.guard.restore_day(today, saved)
         self.state.setdefault("soc", self.params.lo)
         self.state.setdefault("savings", {})          # "YYYY-MM-DD" -> kr
         self.state.setdefault("correction", {})       # "hour" -> factor
@@ -305,6 +316,10 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def _save(self) -> None:
         await self._store.async_save(self.state)
+
+    async def async_save_on_stop(self, _event: Event | None = None) -> None:
+        """Save what has changed since the last plan, before Home Assistant stops or the entry unloads."""
+        await self._save()
 
     @callback
     def async_shutdown_listeners(self) -> None:

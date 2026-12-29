@@ -103,6 +103,11 @@ class PhaseGuard:
         return {"sankningar": 0, "begransad_min": 0.0, "forlorad_kwh": 0.0, "over_utan_skydd_min": 0.0,
                 "minsta_utrymme_kw": None}
 
+    def restore_day(self, key: str, saved: dict[str, Any]) -> None:
+        """Continue the statistics of ``key`` (YYYY-MM-DD) that were saved before a restart."""
+        self._day_key = key
+        self.day = {k: saved.get(k, v) for k, v in self._new_day().items()}
+
     # ---------- main ----------
     def ease_in(self, charging_kw: float) -> None:
         """The battery is about to charge with ``charging_kw``. When that is more than before, start

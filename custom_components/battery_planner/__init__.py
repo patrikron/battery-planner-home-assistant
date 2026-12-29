@@ -7,7 +7,7 @@ from pathlib import Path
 from homeassistant.components.frontend import add_extra_js_url
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import Platform
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP, Platform
 from homeassistant.core import HomeAssistant
 
 from .const import DOMAIN, VERSION
@@ -40,6 +40,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     coordinator.async_start_watching_car()
     coordinator.async_start_watching_reward()
     entry.async_on_unload(entry.add_update_listener(_async_reload))
+    entry.async_on_unload(hass.bus.async_listen(EVENT_HOMEASSISTANT_STOP, coordinator.async_save_on_stop))
     return True
 
 
@@ -50,4 +51,5 @@ async def _async_reload(hass: HomeAssistant, entry: ConfigEntry) -> None:
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     coordinator: BatteryPlannerCoordinator = hass.data[DOMAIN].pop(entry.entry_id)
     coordinator.async_shutdown_listeners()
+    await coordinator.async_save_on_stop()
     return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
