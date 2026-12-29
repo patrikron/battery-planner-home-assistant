@@ -18,7 +18,7 @@
  * type: custom:battery-planner-health-card     solprognosens källa och batteriets slitage
  * entity: sensor.batteriplanerare_plan   (valfri, standard)
  */
-const CARD_VERSION = "0.28.7";
+const CARD_VERSION = "0.28.8";
 
 const C = {
   bg: "var(--ha-card-background, var(--card-background-color, #14161b))",
@@ -1109,11 +1109,27 @@ class BatteryPlannerInsightsCard extends HTMLElement {
     const bars = rows
       .map((r) => `<div class="row"><span class="k">${r.k}</span><div class="track"><div class="bar ${r.cls}" style="width:${Math.max(1.5, (100 * Math.abs(r.v)) / max)}%"></div></div><span class="v">${fmtKr(r.v)}</span></div>`)
       .join("");
+    if (s.batteri_kr !== undefined) return `<div class="scen">${bars}</div>${this._realNote(s)}`;
     const parts = [];
     if (s.bara_nat !== null && s.bara_nat !== undefined) parts.push(`Solen sparar <b>${fmtKr(s.bara_nat - s.sol)}</b>`);
     parts.push(`batteriet ${parts.length ? "ytterligare " : "sparar "}<b>${fmtKr(s.sol - s.sol_batteri)}</b>`);
     const txt = parts.join(", ");
     return `<div class="scen">${bars}</div><div class="note">${txt.charAt(0).toUpperCase() + txt.slice(1)} på ${s.dagar} ${s.dagar === 1 ? "dag" : "dagar"}. Elkostnad efter såld el.</div>`;
+  }
+
+  /** With a real battery: what it saved, and the time in shadow mode before it by itself. */
+  _realNote(s) {
+    const dm = (iso) => `${Number(iso.slice(8))}/${Number(iso.slice(5, 7))}`;
+    const n = (d) => `${d} ${d === 1 ? "dag" : "dagar"}`;
+    const mixed = s.skugga_dagar > 0;
+    const sun = s.bara_nat !== null && s.bara_nat !== undefined
+      ? `Solen sparar <b>${fmtKr(s.bara_nat - s.sol)}</b>${mixed ? ` på ${n(s.dagar)}` : ""}` : "";
+    const saved = `<b>${fmtKr(s.batteri_kr)}</b>`;
+    const bat = mixed ? `atteriet sparar ${saved} sedan ${dm(s.batteri_fran)} (${n(s.batteri_dagar)})`
+      : `atteriet ${sun ? "ytterligare" : "sparar"} ${saved} på ${n(s.batteri_dagar)}`;
+    const txt = !sun ? `B${bat}` : mixed ? `${sun}. B${bat}` : `${sun}, b${bat}`;
+    return `<div class="note">${txt}. Elkostnad efter såld el.</div>${mixed
+      ? `<div class="note shadow">Skuggläget före ${dm(s.batteri_fran)}: <b>${fmtKr(s.skugga_kr)}</b> på ${n(s.skugga_dagar)}, beräknat med ett virtuellt batteri och inte medräknat ovan.</div>` : ""}`;
   }
 
   _axis(days, W, x0, bw, y) {
@@ -1123,16 +1139,20 @@ class BatteryPlannerInsightsCard extends HTMLElement {
 
   _savingChart(days) {
     const W = 600, H = 120, x0 = 34, top = 8, bot = 22;
-    const vals = days.map((d) => (d.solar || 0) - (d.batt || 0));
+    // The real battery's days are filled, the virtual battery's days before it are outlined
+    const real = days.some((d) => d.real_net !== undefined);
+    const shadow = (d) => real && d.real_net === undefined;
+    const vals = days.map((d) => (d.real_net !== undefined ? d.real_net : (d.solar || 0) - (d.batt || 0)));
     const hi = Math.max(1, ...vals), lo = Math.min(0, ...vals);
     const bw = (W - x0 - 4) / days.length;
     const y = (v) => top + ((hi - v) / (hi - lo)) * (H - top - bot);
-    const bars = vals.map((v, i) => `<rect x="${x0 + i * bw + bw * 0.15}" width="${bw * 0.7}" y="${Math.min(y(v), y(0))}" height="${Math.max(1, Math.abs(y(v) - y(0)))}" rx="2" fill="${v >= 0 ? C.cyan : C.amber}"><title>${days[i].day}: ${v.toFixed(1)} kr</title></rect>`).join("");
+    const bars = vals.map((v, i) => `<rect x="${x0 + i * bw + bw * 0.15}" width="${bw * 0.7}" y="${Math.min(y(v), y(0))}" height="${Math.max(1, Math.abs(y(v) - y(0)))}" rx="2" ${shadow(days[i]) ? `fill="none" stroke-width="1.2" stroke` : "fill"}="${v >= 0 ? C.cyan : C.amber}"><title>${days[i].day}: ${v.toFixed(1)} kr${shadow(days[i]) ? " (skuggläge, beräknat)" : ""}</title></rect>`).join("");
     return `<svg class="chart" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
       <line x1="${x0}" x2="${W}" y1="${y(0)}" y2="${y(0)}" stroke="${C.grid}"/>
       <text class="ax" x="${x0 - 6}" y="${y(hi) + 4}" text-anchor="end">${Math.round(hi)}</text>
       <text class="ax" x="${x0 - 6}" y="${y(0) + 4}" text-anchor="end">0</text>
-      ${bars}${this._axis(days, W, x0, bw, H - 6)}</svg>`;
+      ${bars}${this._axis(days, W, x0, bw, H - 6)}</svg>${days.some(shadow)
+        ? '<div class="legend"><span><i class="o cy"></i>Skuggläge, beräknat</span><span><i class="f cy"></i>Riktiga batteriet</span></div>' : ""}`;
   }
 
   _pairChart(days, fk, ak, unit) {
@@ -1238,6 +1258,8 @@ class BatteryPlannerInsightsCard extends HTMLElement {
       .legend { display:flex; gap:14px; font-size:0.75em; color:${C.muted}; margin-top:4px; }
       .legend i { display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:5px; vertical-align:-1px; }
       .legend i.o { border:1.2px solid ${C.muted}; box-sizing:border-box; } .legend i.f { background:${C.muted}; }
+      .legend i.o.cy { border-color:${C.cyan}; } .legend i.f.cy { background:${C.cyan}; }
+      .note.shadow { margin-top:6px; }
       .foot { display:flex; flex-wrap:wrap; gap:14px; margin-top:12px; font-size:0.8em; color:${C.muted}; }
       .foot b { color:${C.text}; font-weight:600; }
       .empty { padding:14px; text-align:center; color:${C.muted}; font-size:0.9em; }

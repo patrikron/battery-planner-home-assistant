@@ -340,3 +340,38 @@ async def test_tomorrows_saving_is_after_the_charge_cost(hass, freezer):
     assert p["lager_kr"] < -4.9
     assert abs(data["saving_tomorrow_fc"] - (p["till_huset_kr"] - p["natladdning_kr"] + p["lager_kr"]
                                              - p["slitage_kr"] - p["egenforbrukning_kr"])) < 0.05
+
+
+async def test_insights_show_the_real_battery_and_keep_shadow_days_apart(hass, freezer):
+    freezer.move_to(dt_util.start_of_local_day().replace(year=2026, month=12, day=19) + timedelta(hours=12))
+    days = {"2026-12-16": {"grid": 110.0, "solar": 100.0, "batt": 70.0},
+            "2026-12-17": {"grid": 110.0, "solar": 100.0, "batt": 80.0, "real": 9.0, "real_wear": 1.0, "real_idle": 2.0},
+            "2026-12-18": {"grid": 110.0, "solar": 100.0, "batt": 95.0},      # the real battery stood still
+            "2026-12-19": {"grid": 50.0, "solar": 40.0, "batt": 40.0, "real": -1.0},
+            "2026-12-20": {"load_fc": 40.0}}
+    result = SimpleNamespace(hours=[], grid_gain=None, use_skipped=[], grid_skipped=False, grid_run=False)
+
+    async def summary(**data):
+        c = _coord(hass, **data)
+        await _load(c, {"days": {k: dict(v) for k, v in days.items()}})
+        c._saving_ahead = 0.0
+        c.async_shutdown_listeners()
+        return c._summary(result)
+
+    out = await summary(battery_energy_in_entity="sensor.b_in", battery_energy_out_entity="sensor.b_out")
+    tot = out["scenarios"]["totalt"]
+    assert (tot["bara_nat"], tot["sol"], tot["sol_batteri"], tot["dagar"]) == (380.0, 340.0, 335.0, 4)
+    assert (tot["batteri_kr"], tot["batteri_dagar"], tot["batteri_fran"]) == (5.0, 3, "2026-12-17")
+    assert (tot["skugga_kr"], tot["skugga_dagar"]) == (30.0, 1)
+    assert tot["batteri_kr"] == out["real_saving_month"]
+    assert out["scenarios"]["idag"]["batteri_kr"] == out["real_saving_today"] == -1.0
+    assert out["scenarios"]["idag"]["skugga_dagar"] == 0
+    assert [out["days"][k].get("real_net") for k in sorted(days)[:4]] == [None, 6.0, 0.0, -1.0]
+
+    # Only a virtual battery: as before
+    for d in days.values():
+        for k in ("real", "real_wear", "real_idle"):
+            d.pop(k, None)
+    out = await summary()
+    assert out["scenarios"]["totalt"] == {"bara_nat": 380.0, "sol": 340.0, "sol_batteri": 285.0, "dagar": 4}
+    assert out["days"] == days
