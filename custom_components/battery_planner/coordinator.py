@@ -1211,6 +1211,16 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not self.last_update_success:
             await self._async_control()
 
+    @staticmethod
+    def _hold_level(soc: float, held: dict[str, Any] | None) -> int:
+        """Stop level when a hold starts, or goes on with a new end after a replan.
+
+        A new hold stops 1 % under the state of charge. One that goes on keeps its level: taking
+        1 % off again at every replan let the battery cover the house a step at a time. Never above
+        the state of charge, since Growatt then charges from the grid even in Load first."""
+        pct = int(soc) - 1
+        return max(pct, min(int(held["pct"]), int(soc))) if held else pct
+
     def _sleep_hold(self, cmd: Command) -> Command:
         """Hold the battery with Load first and the on-grid stop level just under the state of
         charge, so the inverter can fall asleep, instead of Grid first 0 % (which idles at ~170 W).
@@ -1235,7 +1245,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             reserve = float(self._opt(CONF_MIN_SOC))
             if soc is None or soc - 1 <= reserve:
                 return cmd   # no real state of charge, or nothing to hold above the reserve
-            pct = int(soc) - 1
+            pct = self._hold_level(soc, held)
             self.state["sleep_hold"] = {"key": key, "pct": pct}
         return Command(hold_stop_pct=pct, reason=f"sparar batteriet i viloläge (stopp {pct} %)")
 
@@ -1317,7 +1327,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             reserve = float(self._opt(CONF_MIN_SOC))
             if soc is None or soc - 1 <= reserve:
                 return cmd
-            pct = int(soc) - 1
+            pct = self._hold_level(soc, held)
             self.state["save_hold"] = {"key": key, "pct": pct}
         return Command(hold_stop_pct=pct, reason=f"sparar billig el till senare (stopp {pct} %)")
 

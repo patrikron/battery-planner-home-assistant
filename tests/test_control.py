@@ -401,6 +401,34 @@ async def test_save_cheap_holds_kept_energy_in_every_mode(hass):
     assert coord._save_hold(Command(reason="ingen nätladdning")).hold_stop_pct == 80
 
 
+async def test_hold_that_goes_on_after_a_replan_keeps_its_level(hass):
+    """Every replan that moved the end of the block took 1 % off again, so the battery sank a step at a time."""
+    from datetime import timedelta
+    from homeassistant.util import dt as dt_util
+    entry, _svc = await _setup(hass, CONTROL_GRID_CHARGE)
+    hass.config_entries.async_update_entry(entry, options={**entry.data, "save_cheap": True, "soc_entity": "sensor.soc",
+                                                           "capacity_kwh": 30, "min_soc_pct": 10})
+    await hass.async_block_till_done()
+    coord = hass.data[DOMAIN][entry.entry_id]
+    h0 = dt_util.now().replace(minute=0, second=0, microsecond=0)
+
+    def hold(soc, hours):
+        hass.states.async_set("sensor.soc", str(soc))
+        coord.state["plan"] = [{"start": (h0 + timedelta(hours=k)).isoformat(), "action": "idle", "soc_end": 28, "load": 1.0}
+                               for k in range(hours)]
+        return coord._save_hold(Command()).hold_stop_pct
+
+    assert hold(96, 3) == 95      # a new hold: 1 % under
+    assert hold(95, 4) == 95      # standing at its level, new end: kept
+    assert hold(94, 5) == 94      # the inverter took a little itself: not above the charge, no further 1 %
+    assert hold(94, 6) == 94
+    assert hold(95, 7) == 94
+    assert hold(98, 8) == 97      # charged by the sun: follows up
+    coord.state["plan"] = [{"start": h0.isoformat(), "action": "discharge", "soc_end": 25, "load": 1.0}]
+    assert coord._save_hold(Command()).hold_stop_pct is None
+    assert hold(94, 9) == 93      # the plan used the battery in between: a new hold
+
+
 @pytest.fixture
 def _load_history():
     """1 kWh per hour in the house, also after the entry is loaded again."""
