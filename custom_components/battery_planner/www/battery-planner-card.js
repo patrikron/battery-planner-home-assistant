@@ -5,9 +5,10 @@
  *   charging_rows: 6
  *   Flikar "Närmaste dygnet", "Imorgon" och "Historik" (vad batteriet gjorde, dag för dag, ca 8 dygn bakåt).
  *   collapsed: true       (allt under raden "Laddar …, används …" fälls ihop bakom "Visa mer")
- *   show_controls: true   ("Stoppa batteriet" och "Använd batteriet"; under "Visa mer" även "Ladda billigt", "Export" och "Sälj nu")
+ *   show_controls: true   ("Stoppa batteriet" och "Använd batteriet"; under "Visa mer" även "Ladda billigt", "Spara billig el", "Export" och "Sälj nu")
  *   show_inverter: true   (under "Visa mer": vad växelriktaren ska göra nu; fel och varningar syns alltid)
  *   export_entity: switch.batteriplanerare_tillat_export
+ *   save_cheap_entity: switch.batteriplanerare_spara_billig_el
  *   sell_now_entity: switch.batteriplanerare_salj_nu
  *   stop_entity: switch.batteriplanerare_stoppa_batteriet   (styrläget: "Stoppa batteriet")
  *   use_entity: switch.batteriplanerare_anvand_batteriet    (styrläget: "Använd batteriet")
@@ -17,7 +18,7 @@
  * type: custom:battery-planner-health-card     solprognosens källa och batteriets slitage
  * entity: sensor.batteriplanerare_plan   (valfri, standard)
  */
-const CARD_VERSION = "0.28.4";
+const CARD_VERSION = "0.28.6";
 
 const C = {
   bg: "var(--ha-card-background, var(--card-background-color, #14161b))",
@@ -183,6 +184,7 @@ class BatteryPlannerCard extends HTMLElement {
       show_controls: true,
       show_inverter: true,
       export_entity: "switch.batteriplanerare_tillat_export",
+      save_cheap_entity: "switch.batteriplanerare_spara_billig_el",
       sell_now_entity: "switch.batteriplanerare_salj_nu",
       stop_entity: "switch.batteriplanerare_stoppa_batteriet",
       use_entity: "switch.batteriplanerare_anvand_batteriet",
@@ -277,7 +279,7 @@ class BatteryPlannerCard extends HTMLElement {
     this._hass = hass;
     const c = this._config || {};
     const sig = [c.entity, c.soc_entity, c.soc_kwh_entity, c.today_entity, c.month_entity, c.error_entity,
-      c.export_entity, c.sell_now_entity, c.stop_entity, c.use_entity, c.charge_entity]
+      c.export_entity, c.save_cheap_entity, c.sell_now_entity, c.stop_entity, c.use_entity, c.charge_entity]
       .map((id) => (hass.states[id] ? hass.states[id].last_updated : "")).join("|") + "|" + this._sleepHtml() + "|" + this._headChip(hass.states[c.entity], "") + "|" + this._liveRate((hass.states[c.entity] || { attributes: {} }).attributes.styrning);
     if (sig === this._sig) return;
     this._sig = sig;
@@ -422,17 +424,22 @@ class BatteryPlannerCard extends HTMLElement {
     this._render();
   }
 
-  /** Quick settings behind "Visa mer": "Ladda billigt", allow export and "Sälj nu". */
+  /** Quick settings behind "Visa mer": "Ladda billigt", "Spara billig el", allow export and "Sälj nu". */
   _controls() {
     const c = this._config;
     const exp = this._hass.states[c.export_entity];
+    const save = this._hass.states[c.save_cheap_entity];
     const sell = this._hass.states[c.sell_now_entity];
     const charge = this._chargeButton();
-    if (!exp && !sell && !charge) return "";
+    if (!exp && !save && !sell && !charge) return "";
     const expOn = exp && exp.state === "on";
+    const saveOn = save && save.state === "on";
     const sellOn = sell && sell.state === "on";
     return `<div class="ctrls">
       ${charge}
+      ${save ? `<button class="ctrl ${saveOn ? "on" : ""}" data-toggle="${c.save_cheap_entity}" aria-pressed="${saveOn}"
+        title="Spara billig el till dyrare dagar och låt batteriet stå still under tiden. Samma val som under Konfigurera.">
+        <ha-icon icon="mdi:piggy-bank-outline"></ha-icon>Spara billig el ${saveOn ? "på" : "av"}</button>` : ""}
       ${exp ? `<button class="ctrl ${expOn ? "on" : ""}" data-toggle="${c.export_entity}" aria-pressed="${expOn}"
         title="Får planen sälja från batteriet när det lönar sig">
         <ha-icon icon="mdi:transmission-tower-export"></ha-icon>Export ${expOn ? "på" : "av"}</button>` : ""}

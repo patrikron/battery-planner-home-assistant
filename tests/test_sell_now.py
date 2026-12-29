@@ -74,3 +74,31 @@ async def test_switches_and_tomorrow_saving(hass):
         assert entry.options["allow_export"] is True
         assert entry.options["capacity_kwh"] == 15.36
         assert hass.states.get("switch.batteriplanerare_tillat_export").state == "on"
+
+
+async def test_save_cheap_switch_and_options_agree(hass):
+    entry, hist = await _setup(hass)
+    sw = "switch.batteriplanerare_spara_billig_el"
+    with patch("custom_components.battery_planner.coordinator.BatteryPlannerCoordinator._history", return_value=hist):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        assert hass.states.get(sw).state == "off"
+
+        # The switch writes the option, keeps the others, and the new plan uses it
+        await hass.services.async_call("switch", "turn_on", {"entity_id": sw}, blocking=True)
+        await hass.async_block_till_done()
+        assert entry.options["save_cheap"] is True
+        assert entry.options["capacity_kwh"] == 15.36 and entry.options["allow_export"] is False
+        assert hass.states.get(sw).state == "on"
+        coord = hass.data[DOMAIN][entry.entry_id]
+        assert coord.params.hold_sleeps is True
+
+        # Already on: no reload
+        await hass.services.async_call("switch", "turn_on", {"entity_id": sw}, blocking=True)
+        await hass.async_block_till_done()
+        assert hass.data[DOMAIN][entry.entry_id] is coord
+
+        # Changed in the options form: the switch follows
+        hass.config_entries.async_update_entry(entry, options={**entry.options, "save_cheap": False})
+        await hass.async_block_till_done()
+        assert hass.states.get(sw).state == "off"
