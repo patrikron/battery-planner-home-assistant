@@ -1213,7 +1213,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     @staticmethod
     def _hold_level(soc: float, held: dict[str, Any] | None) -> int:
-        """Stop level when a hold starts, or goes on with a new end after a replan.
+        """Stop level when a hold starts, or goes on (also with a new end after a replan).
 
         A new hold stops 1 % under the state of charge. One that goes on keeps its level: taking
         1 % off again at every replan let the battery cover the house a step at a time. Never above
@@ -1293,42 +1293,51 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if t is not None and t + timedelta(hours=1) > now:
                 rows.append((t, r))
 
-        def holds(r) -> bool:
+        def still(r) -> bool:
             if r.get("reward_rest"):
                 return False   # stands still only for the grid service session, not to save energy
-            # Battery above the reserve, standing still, while the house buys power. A grid
-            # charge too small to write (under MIN_GRID_KWH) stands still too: in Load first the
-            # battery would cover the house instead.
-            still = r.get("action") == "idle" or (
+            # Battery above the reserve, standing still. A grid charge too small to write (under
+            # MIN_GRID_KWH) stands still too: in Load first the battery would cover the house
+            # instead. So does an hour that only charges from the sun: the stop level does not
+            # stop that.
+            return float(r.get("soc_end", 0)) > bp.lo + 0.2 and (r.get("action") == "idle" or (
                 r.get("action") == "charge" and float(r.get("grid_charge", 0) or 0) < MIN_GRID_KWH
-                and float(r.get("to_load", 0) or 0) + float(r.get("to_grid", 0) or 0) <= 0.05)
-            return still and float(r.get("soc_end", 0)) > bp.lo + 0.2 and float(r.get("load", 0)) > 0.05
+                and float(r.get("to_load", 0) or 0) + float(r.get("to_grid", 0) or 0) <= 0.05))
 
-        n = 0
-        for _t, r in rows:
-            if not holds(r):
-                break
-            n += 1
+        def grid_charges(i: int) -> bool:
+            return i < len(rows) and float(rows[i][1].get("grid_charge", 0) or 0) >= MIN_GRID_KWH
+
+        # Hours where the house buys power hold the battery. Hours the sun is expected to cover
+        # belong to the block only when the saving goes on after them: if the sun gives less than
+        # expected the battery would cover the house. Before a planned discharge it may do that.
+        n = end = 0
+        while end < len(rows) and still(rows[end][1]):
+            end += 1
+            if float(rows[end - 1][1].get("load", 0)) > 0.05:
+                n = end
         # Right before a grid charge the battery is held however short the block is: using it
         # now only to buy the energy back an hour later loses the round trip
-        before_charge = n < len(rows) and float(rows[n][1].get("grid_charge", 0) or 0) >= MIN_GRID_KWH
+        if before_charge := grid_charges(end):
+            n = end
         if n == 0:
             self.state.pop("save_hold", None)
             return cmd
         key = (rows[0][0] + timedelta(hours=n)).isoformat()
         held = self.state.get("save_hold")
-        if held and held.get("key") == key:
-            pct = held["pct"]
-        elif n < SLEEP_HOLD_MIN_H and not before_charge:
+        same = bool(held) and held.get("key") == key
+        if not same and n < SLEEP_HOLD_MIN_H and not before_charge:
             self.state.pop("save_hold", None)
             return cmd
+        soc = self.real_soc_pct()
+        if soc is None and same:
+            pct = held["pct"]
+        elif soc is None or soc - 1 <= float(self._opt(CONF_MIN_SOC)):
+            return cmd
         else:
-            soc = self.real_soc_pct()
-            reserve = float(self._opt(CONF_MIN_SOC))
-            if soc is None or soc - 1 <= reserve:
-                return cmd
+            # Also inside a block: up when the sun has charged, never above the state of charge
             pct = self._hold_level(soc, held)
             self.state["save_hold"] = {"key": key, "pct": pct}
+        rows[0][1]["held"] = True   # booked as standing still, also when the sun gave too little
         return Command(hold_stop_pct=pct, reason=f"sparar billig el till senare (stopp {pct} %)")
 
     def _control_summary(self) -> dict[str, Any]:
@@ -2042,7 +2051,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if row:
                 hp.grid_charge, hp.solar_charge = row["grid_charge"], row["solar_charge"]
                 hp.to_load, hp.to_grid = row["to_load"], row["to_grid"]
-                hp.load_first = row["load"] <= 0.05
+                hp.load_first = row["load"] <= 0.05 and not row.get("held")
                 update_correction_dict = {int(k): v for k, v in self.state["correction"].items()}
                 update_correction(update_correction_dict, t.hour, row.get("base", row["load"]), actual_base)
                 self.state["correction"] = {str(k): v for k, v in update_correction_dict.items()}
