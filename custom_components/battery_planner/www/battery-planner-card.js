@@ -18,7 +18,7 @@
  * type: custom:battery-planner-health-card     solprognosens källa och batteriets slitage
  * entity: sensor.batteriplanerare_plan   (valfri, standard)
  */
-const CARD_VERSION = "0.28.6";
+const CARD_VERSION = "0.28.7";
 
 const C = {
   bg: "var(--ha-card-background, var(--card-background-color, #14161b))",
@@ -123,19 +123,19 @@ function tomorrowRows(plan, now) {
   return plan.filter((r) => sameDay(new Date(r.start), t));
 }
 
-/** What the battery does in one hour, finer than r.action: grid/sun charge, sell, to house or idle. */
+/** What the battery mainly does in one hour, finer than r.action: grid/sun charge, sell, to house or idle. */
 function hourKind(r) {
   if ((r.grid_charge || 0) > 0.05) return "grid";
   if ((r.solar_charge || 0) > 0.05) return "sun";
-  if ((r.to_grid || 0) > 0.05) return "sell";
-  if ((r.to_load || 0) > 0.05) return "house";
+  const house = r.to_load || 0, sold = r.to_grid || 0;
+  if (house + sold > 0.05) return sold > house ? "sell" : "house";
   return "idle";
 }
 
 const KIND_TXT = { grid: "Laddar från nätet", sun: "Laddar med sol", sell: "Säljer till nätet", house: "Driver huset", idle: "Väntar" };
 const KIND_CLS = { grid: "ch", sun: "sun", sell: "sell", house: "dis", idle: "idle" };
 
-/** Consecutive hours with the same kind: [{kind, from, to, kwh, cost, income, soc}] */
+/** Consecutive hours with the same kind: [{kind, from, to, kwh, house, sold, cost, soc}] */
 function kindSpans(plan) {
   const out = [];
   for (const r of plan) {
@@ -143,12 +143,14 @@ function kindSpans(plan) {
     const t = new Date(r.start);
     let last = out[out.length - 1];
     if (!(last && last.kind === k && t - last.to === 0)) {
-      last = { kind: k, from: t, to: t, kwh: 0, cost: 0, income: 0, soc: 0 };
+      last = { kind: k, from: t, to: t, kwh: 0, house: 0, sold: 0, cost: 0, soc: 0 };
       out.push(last);
     }
     last.to = new Date(t.getTime() + 3600e3);
     const g = r.grid_charge || 0, s = r.solar_charge || 0, h = r.to_load || 0, x = r.to_grid || 0;
-    last.kwh += k === "grid" || k === "sun" ? g + s : h + x;
+    last.kwh += k === "grid" || k === "sun" ? g + s : k === "sell" ? x : h;
+    last.house += h;
+    last.sold += x;
     last.cost += g * (r.price || 0);
     last.soc = r.soc_end;
   }
@@ -701,15 +703,16 @@ class BatteryPlannerCard extends HTMLElement {
     const list = sp.map((s) => `<div class="crow day">
         <span class="when">${hh(s.from)}–${hh(s.to)}</span>
         <span class="amt"><i class="dot ${KIND_CLS[s.kind]}"></i>${KIND_TXT[s.kind]}</span>
-        <span class="price">${kwh(s.kwh)} kWh${s.kind === "grid" ? ` · ca ${fmtKr(s.cost)}` : ""}</span>
+        <span class="price">${kwh(s.kwh)} kWh${s.kind === "grid" ? ` · ca ${fmtKr(s.cost)}` : ""}${s.kind === "house" && s.sold > 0.05 ? ` · ${kwh(s.sold)} kWh sålt` : ""}${s.kind === "sell" && s.house > 0.05 ? ` · ${kwh(s.house)} kWh till huset` : ""}</span>
         <span class="after" title="Energi i batteriet när blocket slutar">kvar ${kwh(s.soc)} kWh</span>
       </div>`).join("");
-    const sum = (k) => sp.filter((s) => s.kind === k).reduce((a, s) => a + s.kwh, 0);
+    // Counted per kWh and not per block: an hour can both cover the house and sell a little
+    const sum = (key) => rows.reduce((a, r) => a + (r[key] || 0), 0);
     const parts = [];
-    if (sum("grid") > 0.05) parts.push(`${kwh(sum("grid"))} kWh från nätet`);
-    if (sum("sun") > 0.05) parts.push(`${kwh(sum("sun"))} kWh sol`);
-    if (sum("house") > 0.05) parts.push(`${kwh(sum("house"))} kWh till huset`);
-    if (sum("sell") > 0.05) parts.push(`${kwh(sum("sell"))} kWh sålt`);
+    if (sum("grid_charge") > 0.05) parts.push(`${kwh(sum("grid_charge"))} kWh från nätet`);
+    if (sum("solar_charge") > 0.05) parts.push(`${kwh(sum("solar_charge"))} kWh sol`);
+    if (sum("to_load") > 0.05) parts.push(`${kwh(sum("to_load"))} kWh till huset`);
+    if (sum("to_grid") > 0.05) parts.push(`${kwh(sum("to_grid"))} kWh sålt`);
     return `<div class="charging">
       <div class="sub">${head}</div>
       ${list}
@@ -846,8 +849,8 @@ class BatteryPlannerCard extends HTMLElement {
       if (p.slitage_kr > 0.004) rows.push(row("Slitage", `${(b.slitage_kr_kwh || 0).toLocaleString("sv-SE")} kr per urladdad kWh`, signed(-p.slitage_kr)));
       if (p.egenforbrukning_kr > 0.004) rows.push(row("Batteriets egen förbrukning", `vaket ${Math.round(p.vaken_h || 0)} h à ${b.egenforbrukning_w} W`, signed(-p.egenforbrukning_kr)));
       if (Math.abs(p.lager_kr || 0) > 0.004) rows.push(row(
-        (p.lager_kr || 0) > 0 ? "El som sparas i batteriet" : "El ur batteriet, betald tidigare",
-        "räknas till vad den kostade att ladda", signed(p.lager_kr)));
+        (p.lager_kr || 0) > 0 ? "El som sparas i batteriet" : "Laddkostnad för elen som används",
+        (p.lager_kr || 0) > 0 ? "räknas till vad den kostade att ladda" : "betald när batteriet laddades", signed(p.lager_kr)));
       return rows;
     };
     const rows = items(p);
