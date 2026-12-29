@@ -1,6 +1,7 @@
 """Switches for Batteriplanerare – quick settings for the planner itself.
 
-"Tillåt export" and "Sälj nu" only change the planner's own options and the simulated battery.
+"Tillåt export" and "Spara billig el" are the same settings as in the options form.
+"Sälj nu" only changes the simulated battery.
 "Stoppa batteriet" and "Använd batteriet" override the plan on the real inverter and only work
 in control mode; in shadow mode they stay off and do nothing.
 """
@@ -12,29 +13,31 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import CONF_ALLOW_EXPORT, DOMAIN
+from .const import CONF_ALLOW_EXPORT, CONF_SAVE_CHEAP, DOMAIN
 from .sensor import _Entity
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback) -> None:
     c = hass.data[DOMAIN][entry.entry_id]
-    async_add_entities([AllowExportSwitch(c), SellNowSwitch(c),
+    async_add_entities([OptionSwitch(c, CONF_ALLOW_EXPORT, "Tillåt export", "mdi:transmission-tower-export"),
+                        OptionSwitch(c, CONF_SAVE_CHEAP, "Spara billig el", "mdi:piggy-bank-outline"),
+                        SellNowSwitch(c),
                         ManualSwitch(c, "stop", "battery_stop", "Stoppa batteriet", "mdi:battery-off-outline"),
                         ManualSwitch(c, "use", "battery_use", "Använd batteriet", "mdi:battery-arrow-down-outline"),
                         ManualSwitch(c, "charge", "battery_charge_cheap", "Ladda billigt", "mdi:battery-charging-high")])
 
 
-class AllowExportSwitch(_Entity, SwitchEntity):
-    """Same setting as "Tillåt försäljning från batteriet" in the options form."""
+class OptionSwitch(_Entity, SwitchEntity):
+    """An on/off setting from the options form, so the switch and the form always agree."""
 
-    _attr_icon = "mdi:transmission-tower-export"
-
-    def __init__(self, c):
-        super().__init__(c, "allow_export", "Tillåt export")
+    def __init__(self, c, option: str, name: str, icon: str):
+        super().__init__(c, option, name)
+        self._option = option
+        self._attr_icon = icon
 
     @property
     def is_on(self):
-        return bool(self.coordinator._opt(CONF_ALLOW_EXPORT))
+        return bool(self.coordinator._opt(self._option))
 
     async def async_turn_on(self, **kwargs) -> None:
         self._set(True)
@@ -43,9 +46,11 @@ class AllowExportSwitch(_Entity, SwitchEntity):
         self._set(False)
 
     def _set(self, value: bool) -> None:
+        if value == self.is_on:
+            return   # an automation may repeat the call; do not reload for nothing
         entry = self.coordinator.entry
         # The options form saves every field, but an entry may still only have data
-        options = {**entry.data, **entry.options, CONF_ALLOW_EXPORT: value}
+        options = {**entry.data, **entry.options, self._option: value}
         # The update listener reloads the entry, which plans again with the new setting
         self.hass.config_entries.async_update_entry(entry, options=options)
 
