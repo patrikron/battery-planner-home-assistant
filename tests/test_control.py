@@ -389,7 +389,7 @@ async def test_save_cheap_holds_kept_energy_in_every_mode(hass):
     held = coord._save_hold(Command(reason="ingen nätladdning"))
     assert held.priority == LOAD_FIRST and held.hold_stop_pct == 59
     hass.states.async_set("sensor.soc", "55")
-    assert coord._save_hold(Command()).hold_stop_pct == 59        # fixed for the block
+    assert coord._save_hold(Command()).hold_stop_pct == 55        # never above the state of charge (grid charge)
     coord.state["plan"] = [row(0, "discharge", 15), row(1, "idle", 15)]
     assert coord._save_hold(Command()).hold_stop_pct is None      # the plan uses the energy now
     coord.state["plan"] = [row(0, "idle", 18), row(1, "discharge", 15)]
@@ -427,6 +427,42 @@ async def test_hold_that_goes_on_after_a_replan_keeps_its_level(hass):
     coord.state["plan"] = [{"start": h0.isoformat(), "action": "discharge", "soc_end": 25, "load": 1.0}]
     assert coord._save_hold(Command()).hold_stop_pct is None
     assert hold(94, 9) == 93      # the plan used the battery in between: a new hold
+
+
+async def test_hold_stays_through_hours_with_expected_solar_surplus(hass):
+    """An hour the sun was expected to cover let go of the hold, and the battery covered the rest."""
+    entry, _svc = await _setup(hass, CONTROL_GRID_CHARGE)
+    hass.config_entries.async_update_entry(entry, options={**entry.data, "save_cheap": True, "soc_entity": "sensor.soc",
+                                                           "capacity_kwh": 30, "min_soc_pct": 10})
+    await hass.async_block_till_done()
+    coord = hass.data[DOMAIN][entry.entry_id]
+    h0 = dt_util.now().replace(minute=0, second=0, microsecond=0)
+    idle = {"action": "idle", "soc_end": 28, "load": 1.0}
+    sun = {"action": "charge", "solar_charge": 0.77, "surplus": 0.83, "soc_end": 28, "load": 0.0}
+    full = {"action": "idle", "surplus": 0.83, "soc_end": 30, "load": 0.0}   # the surplus is sold
+    use = {"action": "discharge", "to_load": 1.0, "soc_end": 25, "load": 1.0}
+    grid = {"action": "charge", "grid_charge": 4.0, "soc_end": 30, "load": 1.0}
+
+    def hold(soc, *rows):
+        hass.states.async_set("sensor.soc", str(soc))
+        coord.state["plan"] = [{**r, "start": (h0 + timedelta(hours=k)).isoformat()} for k, r in enumerate(rows)]
+        return coord._save_hold(Command()).hold_stop_pct
+
+    assert hold(94, idle, sun, idle, idle) == 93      # one hour left before the sun: still held
+    assert hold(93, idle, sun, idle, idle) == 93
+    assert hold(93, sun, idle, idle) == 93            # the sunny hour itself
+    assert coord.state["plan"][0]["held"]
+    assert hold(96, sun, idle, idle) == 95            # the sun charged: the level follows up in the block
+    assert hold(95, sun, idle, idle) == 95            # and stays there
+    assert hold(94, sun, idle, idle) == 94            # but never above the state of charge
+    assert hold(94, full, full, idle) == 94
+    assert hold(94, sun, use) is None                 # the energy is used after the sun: as before
+    assert "held" not in coord.state["plan"][0]
+    assert hold(94, idle, sun, use) is None
+    assert hold(94, idle, idle, sun, use) == 93
+    assert hold(94, sun, grid) == 93                  # not used and bought back
+    assert hold(94, sun, sun) is None                 # nothing known after the sun
+    assert hold(11, sun, idle, idle) is None          # nothing above the reserve to hold
 
 
 @pytest.fixture
