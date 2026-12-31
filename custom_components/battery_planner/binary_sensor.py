@@ -36,7 +36,7 @@ class BatteryGridCharge(_Entity, BinarySensorEntity):
     @property
     def is_on(self):
         plan = self.data.get("plan") or []
-        return bool(plan and plan[0].get("grid_charge", 0) > 0.05)
+        return bool(plan and plan[0].get("grid_charge", 0) > 0.05) and not self.coordinator.waiting_for_car
 
 
 class SpareHeatAllowed(_Entity, BinarySensorEntity):
