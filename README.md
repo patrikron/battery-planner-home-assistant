@@ -218,6 +218,8 @@ type: custom:battery-planner-insights-card
 
 Visar scenariojämförelsen (bara nät, med sol, sol + batteri) för idag, månaden eller totalt, besparing per dag och prognos mot utfall för förbrukning och sol. Kortet fylls på när första dygnet är bokfört.
 
+Med ett riktigt batteri (fälten för batteriets laddade och urladdade energi) visar kortet sedan 0.28.8 vad det riktiga batteriet sparade, samma tal som "Sparat idag", från den första dagen det användes. Dagarna i skuggläge före det räknas inte in, utan står på en egen rad och som ofyllda staplar. Med bara det virtuella batteriet är allt som förut.
+
 ### Säkringsskydd och slitage
 
 Sedan 0.7.3 är de två delarna egna kort i stället för en del av insiktskortet:
