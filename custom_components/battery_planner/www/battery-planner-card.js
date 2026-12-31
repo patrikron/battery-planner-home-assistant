@@ -18,7 +18,7 @@
  * type: custom:battery-planner-health-card     solprognosens källa och batteriets slitage
  * entity: sensor.batteriplanerare_plan   (valfri, standard)
  */
-const CARD_VERSION = "0.30.0";
+const CARD_VERSION = "0.31.0";
 
 const C = {
   bg: "var(--ha-card-background, var(--card-background-color, #14161b))",
@@ -869,7 +869,34 @@ class BatteryPlannerCard extends HTMLElement {
       + `<div class="sbn">Att spara elen räknas mot vad den väntas vara värd senare (Spara billig el), därför kan vinsten vara mindre än "Hade gett".</div>`
       : "";
     return `<div class="savebox"><div class="sbh"><b>${head}</b><span class="x" data-close-saving role="button" aria-label="Stäng">✕</span></div>
-      ${rows.join("")}${sum}${loss}${altHtml}</div>`;
+      ${rows.join("")}${sum}${loss}${altHtml}${this._chargeAlt(b.om_natladdat, { row, items, kr, signed })}</div>`;
+  }
+
+  // The plan does not charge from the grid: what the best charge would have given, and why it is left out
+  _chargeAlt(c, { row, items, kr, signed }) {
+    if (!c) return "";
+    const day = (iso) => new Date(iso).toLocaleDateString("sv-SE", { weekday: "short" });
+    const span = (a, z) => `${day(a)} ${hh(new Date(a))}–${hh(new Date(z))}`;
+    const list = (l) => (l || []).map((s) => span(s.start, s.end)).join(", ");
+    const at = (iso) => span(iso, new Date(new Date(iso).getTime() + 3600e3));
+    const pris = c.pris ? `<div class="sbn">Störst prisskillnad: el köpt ${at(c.pris.kop)} för ${kr(c.pris.kop_kr)}/kWh kostar ${kr(c.pris.kostar_kr)}/kWh efter förluster och slitage. Den hade ersatt el för ${kr(c.pris.anvand_kr)}/kWh ${at(c.pris.anvand)}.</div>` : "";
+    const head = `<div class="sbsub">Om batteriet hade laddats från nätet</div>`;
+    if (c.vinst === undefined) return `${head}${pris}<div class="sbn">Prisskillnaden räcker inte till en laddning som lönar sig.</div>`;
+    // The plan counts in steps of 0.25 kWh, so its gain can be a few öre off the rows: then the rows' own sum is shown
+    const rowsGain = c.besparing_kr - (c.utan_kr || 0);
+    const near = Math.abs(rowsGain - c.vinst) <= 0.5;
+    const gain = near ? rowsGain : c.vinst;
+    const why = gain <= 0 ? "laddningen hade kostat mer än den gav"
+      : c.grans && c.vinst < c.grans ? `gränsen (Minsta vinst) är ${kr(c.grans)}, så batteriet laddas inte`
+      : c.vacka ? `för lite för att väcka batteriet (gränsen är ${kr(c.vacka)} per gång)` : "för lite för att ladda";
+    const without = Math.abs(c.utan_kr || 0) > 0.004;
+    const gave = !near || without ? row("Hade gett", "alla timmar med kända priser", signed(c.besparing_kr), "sum") : "";
+    const utan = without ? row("Planen utan nätladdning", "samma timmar", signed(c.utan_kr)) : "";
+    const differs = near ? ""
+      : `<div class="sbn">Vinsten räknar el som är kvar i batteriet till vad den väntas vara värd senare, därför skiljer den sig från raderna ovan.</div>`;
+    return `${head}<div class="sbn">Den bästa laddningen med kända priser: laddar ${list(c.laddar)}, används ${list(c.anvands) || "senare"}.</div>
+      ${items(c).join("")}${gave}${utan}
+      ${row("Vinst av att ladda", why, signed(gain), gave ? "total" : "sum total")}${differs}${pris}`;
   }
 
   _showTip(i) {

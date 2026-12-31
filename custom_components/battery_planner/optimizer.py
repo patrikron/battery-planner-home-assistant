@@ -81,6 +81,7 @@ class PlanResult:
     grid_run: bool = False          # under the limit, but a charge that has begun may finish
     use_skipped: list = field(default_factory=list)   # days the battery is kept: using it gained too little
     use_alt: dict = field(default_factory=dict)        # day -> the plan's hours had the battery been used that day
+    grid_alt: list | None = None    # the hours of the plan with grid charging, when it was left out (grid_skipped)
 
     @property
     def saving(self) -> float:
@@ -312,7 +313,7 @@ def _with_min_gain(price, sell, load, surplus, grid_room, soc0, bp, terminal_val
     nd = list(no_discharge) if no_discharge is not None else [False] * len(price)
     room = grid_room
     plan = run(room, nd)
-    gain, finishing = None, False
+    gain, finishing, full = None, False, None
     if any(hp.grid_charge > 0.05 for hp in plan.hours):
         sun = run([0.0] * len(price), nd)
         gain = total(sun) - total(plan)
@@ -353,9 +354,69 @@ def _with_min_gain(price, sell, load, surplus, grid_room, soc0, bp, terminal_val
     plan.grid_gain = gain
     plan.grid_run = finishing
     plan.grid_skipped = gain is not None and gain < bp.min_grid_gain and not finishing
+    plan.grid_alt = full.hours if plan.grid_skipped else None
     plan.use_skipped = skipped_use
     plan.use_alt = alt
     return plan
+
+
+# Bonuses (kr per kWh delivered) tried by grid_alternative()
+ALT_BONUS = (0.0, 0.05, 0.1, 0.2, 0.4)
+
+
+def grid_alternative(price, sell, load, surplus, grid_room, soc0: float, bp: BatteryParams,
+                     terminal_value: float, result: PlanResult, awake_now: bool = False) -> dict | None:
+    """The best grid charge that ``result`` left out, to show why it does not pay.
+
+    Returns {"hours": the plan with the charge, "gain": what it would have gained in kr (often
+    negative)}, or None when ``result`` charges from the grid or every charge is far from paying.
+
+    A charge under "Minsta vinst" is already known. Otherwise the plan is made again without the
+    cost of waking the battery and with a small bonus per delivered kWh, raised until the plan
+    charges: that is the charge closest to paying. It is then priced with the real costs.
+    """
+    if not result.hours or any(hp.grid_charge > 0.05 for hp in result.hours):
+        return None
+    if result.grid_alt:
+        return {"hours": result.grid_alt, "gain": result.grid_gain}
+    bp0 = replace(bp, min_grid_gain=0.0)
+
+    def total(hours) -> float:
+        cost = sum(_transition(hp.soc_start, hp.soc_end, k, price, sell, load, surplus, grid_room, bp0)[0]
+                   for k, hp in enumerate(hours))
+        return cost - (hours[-1].soc_end - bp.lo) * terminal_value
+
+    hours = None
+    for bonus in ALT_BONUS:
+        easy = replace(bp0, wear_cost=bp.wear_cost - bonus, wake_cost=0.0)
+        trial = optimize(price, sell, load, surplus, grid_room, soc0, easy, terminal_value, awake_now=awake_now).hours
+        if sum(hp.grid_charge for hp in trial) >= 0.5:
+            hours = trial
+            break
+    if hours is None:
+        return None
+    # Days kept by "Minsta vinst" are not the charge's doing: compare with the plan without them
+    ref = (optimize(price, sell, load, surplus, [0.0] * len(price), soc0, bp0, terminal_value, awake_now=awake_now)
+           if result.use_skipped else result)
+    return {"hours": hours, "gain": total(ref.hours) - total(hours)}
+
+
+def best_price_pair(price, load, surplus, grid_room, bp: BatteryParams) -> dict | None:
+    """The hour to buy and the later hour to use the energy with the largest difference per kWh.
+
+    ``cost`` is what a kWh to the house costs when it is bought in hour ``buy``: the price with
+    the losses, plus wear. Only hours when the house needs electricity count as ``use``.
+    """
+    best = None
+    eff = bp.eff_charge * bp.eff_discharge
+    for b in range(len(price)):
+        if grid_room[b] <= 0.05:
+            continue
+        cost = price[b] / eff + bp.wear_cost
+        for u in range(b + 1, len(price)):
+            if load[u] - surplus[u] > 0.05 and (best is None or price[u] - cost > best["diff"]):
+                best = {"buy": b, "use": u, "cost": cost, "diff": price[u] - cost}
+    return best
 
 
 def sell_hour(soc: float, price: float, sell: float, load: float, surplus: float, bp: BatteryParams,

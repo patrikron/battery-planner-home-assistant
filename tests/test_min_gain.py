@@ -132,3 +132,46 @@ def test_a_later_charge_must_pass_the_limit_by_itself():
     plan = optimize(price, sell, load, surplus, room, 8.0, bp, 1.0, run_grid=[True] * n, awake_now=True)
     assert plan.hours[0].grid_charge + plan.hours[1].grid_charge > 0.5
     assert sum(h.grid_charge for h in plan.hours[2:]) == 0
+
+
+def _check_alternative(price, bp, gain_range):
+    from custom_components.battery_planner.optimizer import best_price_pair, default_terminal_value, grid_alternative
+    n = len(price)
+    sell, load, surplus, room = [0.3] * n, [1.5] * n, [0.0] * n, [11.0] * n
+    tv = default_terminal_value(price, bp)
+    plan = optimize(price, sell, load, surplus, room, bp.lo, bp, tv)
+    assert sum(h.grid_charge for h in plan.hours) == 0
+    alt = grid_alternative(price, sell, load, surplus, room, bp.lo, bp, tv, plan)
+    if gain_range is None:
+        assert alt is None
+    else:
+        assert sum(h.grid_charge for h in alt["hours"]) >= 0.5
+        assert gain_range[0] < alt["gain"] < gain_range[1]
+    return plan, alt, best_price_pair(price, load, surplus, room, bp)
+
+
+def test_the_charge_left_out_is_shown_with_its_real_loss():
+    # The price difference covers losses and wear, but not the battery's own consumption
+    _plan, _alt, pair = _check_alternative([1.7] * 6 + [2.05] * 18, _bp(), (-6, 0))
+    assert pair["buy"] == 0 and pair["use"] == 6
+    assert abs(pair["cost"] - (1.7 / 0.97 ** 2 + 0.15)) < 1e-9
+
+
+def test_the_charge_left_out_by_the_wake_cost_is_a_small_gain():
+    _check_alternative([1.0] * 6 + [1.45] * 18, _bp(wake_cost=20), (0, 20))
+
+
+def test_the_charge_left_out_by_the_limit_is_the_plan_that_was_dropped():
+    plan, alt, _pair = _check_alternative([1.0] * 6 + [1.6] * 18, _bp(min_grid_gain=50), (0, 50))
+    assert plan.grid_skipped and alt["gain"] == plan.grid_gain and alt["hours"] is plan.grid_alt
+
+
+def test_flat_prices_have_no_charge_to_show():
+    _check_alternative([2.0] * 24, _bp(), None)
+
+
+def test_no_alternative_when_the_plan_charges():
+    from custom_components.battery_planner.optimizer import grid_alternative
+    price, sell, load, surplus, room = _day(1.5)
+    plan = optimize(price, sell, load, surplus, room, 3.0, _bp(), 1.0)
+    assert plan.grid_alt is None and grid_alternative(price, sell, load, surplus, room, 3.0, _bp(), 1.0, plan) is None

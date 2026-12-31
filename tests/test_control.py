@@ -1100,7 +1100,14 @@ async def test_a_charge_that_began_is_finished_under_the_limit(hass):
     with patch.object(type(coord), "_typical_price", return_value=2.0):
         gain = await plan(86)
         assert gain["hoppad"] and not gain["laddar_klart"] and coord._command.priority == LOAD_FIRST
+        # The details box shows the charge that was left out, and its items add up
+        alt = coord.data["saving_parts"]["om_natladdat"]
+        assert alt["vinst"] == gain["vinst"] and alt["grans"] == 8 and alt["laddar"]
+        items = (alt["till_huset_kr"] + alt["salt_kr"] - alt["natladdning_kr"] - alt["sol_kr"] - alt["slitage_kr"]
+                 - alt["egenforbrukning_kr"] + alt["lager_kr"])
+        assert abs(items - alt["besparing_kr"]) < 0.05
         assert (await plan(30))["vinst"] > 8
+        assert coord.data["saving_parts"]["om_natladdat"] is None
         assert coord._command.priority == BATTERY_FIRST and 1.0 <= coord.state["grid_run"]["price"] < 1.1
         gain = await plan(86)
         assert 0 < gain["vinst"] < 8 and gain["laddar_klart"] and not gain["hoppad"]
