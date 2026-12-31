@@ -35,6 +35,7 @@ from .const import (
     CONF_PHASE_ENTITIES, CONF_PHASE_MARGIN, GUARD_HOLD_S, GUARD_MIN_RAISE_PCT, GUARD_RECOVER_S, GUARD_STEP_PCT, PHASE_CHECK_S, PHASE_STALE_S, STALE_IMBALANCE,
     WAKE_CHECK_S, WAKE_MAX_S, SOC_KEEP_H, SOC_ZERO_S, WAKE_STALE_S, WAKE_VOLTAGE_V, CAR_MIN_KWH, CAR_REPLAN_S, CAR_SILENT_S, CAR_WINDOW_S,
     CONF_GRID_REWARD_ENTITY,
+    CONF_GRID_REWARD_REASON,
     FILL_CHECK_S, FILL_MARGIN_KW, FILL_MIN_KW,
     CONF_CONTROL_MODE, CONF_CONTROL_SLOT, CONF_INVERTER_PREFIX, CONF_CHARGE_FULL_KW, CONF_BATT_POWER_ENTITY,
     CONF_SLEEP_HOLD, CONF_SAVE_CHEAP, CONF_REAL_WEAR,
@@ -66,6 +67,8 @@ EARLY_MIN_KW = 1.0       # nor less room than this
 GOAL_KEEP_H = 12         # keep charging towards the plan's level this long after it was set
 REWARD_START_S = 180   # time for the car to start after the grid service turned on
 REWARD_REASON = "vilar medan Grid Rewards laddar bilen"
+WAIT_REASON = "väntar med nätladdningen, Grid Rewards laddar bilen"
+WAIT_CAR_S = 600         # an "excess" session where the car has stood still this long: charge the battery
 
 
 def _hour(t: datetime) -> datetime:
@@ -130,6 +133,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._active_reason = ""                 # reason of the command last sent to the inverter
         self._unsub_reward = None
         self._resting = False                    # the battery rests for a grid service session
+        self.waiting_for_car = False             # its grid charge waits for the same session
         self._rest_ended: datetime | None = None
         if len(self._phase_ids) == 3:
             self.guard = PhaseGuard(float(self._opt(CONF_FUSE_A)), self._phase_margin, float(self._opt(CONF_MAX_CHARGE)),
@@ -429,7 +433,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         back when the car starts again. Also look whether to start before or go on after the
         plan's charge."""
         await self._check_reward()
-        if not self.controlling or self.control is None:
+        if not self.controlling or self.control is None or self.waiting_for_car:
             return
         reason = self._active_reason
         filling = reason == FILL_REASON
@@ -447,9 +451,9 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     # ---------- resting while a grid service charges the car ----------
     @callback
     def async_start_watching_reward(self) -> None:
-        ent = self._opt(CONF_GRID_REWARD_ENTITY)
-        if ent and not self._unsub_reward:
-            self._unsub_reward = async_track_state_change_event(self.hass, [ent], self._on_reward)
+        ents = [e for e in (self._opt(CONF_GRID_REWARD_ENTITY), self._opt(CONF_GRID_REWARD_REASON)) if e]
+        if self._opt(CONF_GRID_REWARD_ENTITY) and not self._unsub_reward:
+            self._unsub_reward = async_track_state_change_event(self.hass, ents, self._on_reward)
 
     async def _on_reward(self, _event) -> None:
         await self._check_reward()
@@ -463,7 +467,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if st is None or st.state != "on":
             return False
         if not self._opt(CONF_CAR_ENERGY_ENTITY):
-            return True
+            return self._reward_reason() != "shortage"
         if self._car_charging_kw() <= 0:
             return False
         # _car_charging_kw() remembers 10 min; a session can turn from charging to pausing, so
@@ -473,9 +477,37 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         usual = (t1 - t0).total_seconds() / (len(samples) - 1)
         return (dt_util.utcnow() - t1).total_seconds() <= max(CAR_SILENT_S, 3 * usual)
 
+    def _reward_reason(self) -> str:
+        ent = self._opt(CONF_GRID_REWARD_REASON)
+        st = self.hass.states.get(ent) if ent else None
+        return st.state.strip().lower() if st is not None else ""
+
+    def _reward_wants_car(self) -> bool:
+        """A grid service wants to charge the car now, so the battery's grid charge waits: together
+        they overload the phases and the service stops the car. Also before the car has started:
+        up to WAIT_CAR_S when the reason says "excess", else only REWARD_START_S, as the service may
+        have turned on to pause the car. After that a car that stands still does not block the
+        battery."""
+        ent = self._opt(CONF_GRID_REWARD_ENTITY)
+        st = self.hass.states.get(ent) if ent and self.controlling and self.control is not None else None
+        if st is None or st.state != "on" or (reason := self._reward_reason()) == "shortage":
+            return False
+        if self._reward_charging():
+            return True
+        plug = self._opt(CONF_CAR_PLUG_ENTITY)
+        if plug and (p := self.hass.states.get(plug)) is not None and p.state == "off":
+            return False
+        since, limit = st.last_changed, REWARD_START_S
+        if reason == "excess":
+            limit = WAIT_CAR_S
+            samples = getattr(self, "_car_samples", [])
+            moved = [b[0] for a, b in zip(samples, samples[1:]) if b[1] > a[1]]
+            since = max([since, self.hass.states.get(self._opt(CONF_GRID_REWARD_REASON)).last_changed, *moved[-1:]])
+        return (dt_util.utcnow() - since).total_seconds() < limit
+
     async def _check_reward(self) -> None:
-        """Start or end the rest at once, then plan again from the energy that is left."""
-        if self._reward_charging() == self._resting:
+        """Start or end the rest or the wait at once, then plan again from the energy that is left."""
+        if self._reward_charging() == self._resting and self._reward_wants_car() == self.waiting_for_car:
             return
         await self._async_control()
         await self._save()   # the 0 % must be remembered if Home Assistant restarts now
@@ -488,7 +520,10 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """The command that keeps the battery still during the session, None when ``cmd`` (the
         plan's) already does or the stop button is on. Discharge rate 0 % in Load first stops the
         battery at once and lets go at once, unlike the stop level, which can put it to sleep.
-        Goes before "Använd batteriet", which continues after the session."""
+        Goes before "Använd batteriet", which continues after the session. A grid charge waits
+        while the service wants to charge the car, also before the car has started."""
+        if self.waiting_for_car and cmd.priority == BATTERY_FIRST:
+            return Command(discharge_pct=0, reason=WAIT_REASON)
         if not self._resting or self.manual == "stop" or cmd.priority == BATTERY_FIRST:
             return None
         if cmd.hold_stop_pct is not None:
@@ -551,7 +586,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         samples = [s for s in getattr(self, "_car_samples", []) if (now - s[0]).total_seconds() <= CAR_WINDOW_S]
         samples.append((now, kwh))
         self._car_samples = samples
-        if self._reward_charging() != self._resting:
+        if self._reward_charging() != self._resting or self._reward_wants_car() != self.waiting_for_car:
             self.hass.async_create_task(self._check_reward())
         if self._car_charging_kw() <= 0:
             return
@@ -747,6 +782,8 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     def _planned_grid_kw(self, now: datetime) -> float:
         """Grid charging the plan wants this hour, as average power."""
+        if self.waiting_for_car:
+            return 0.0   # not held back by the fuse
         for row in self.state.get("plan") or []:
             start = _parse_time(row.get("start"))
             if start is not None and start <= now < start + timedelta(hours=1):
@@ -1018,15 +1055,19 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 await self.control.async_release()
             return
         was_resting, self._resting = self._resting, self._reward_charging()
-        if was_resting and not self._resting:
+        was_waiting, self.waiting_for_car = self.waiting_for_car, self._reward_wants_car()
+        if was_resting and not self._resting or was_waiting and not self.waiting_for_car:
             self._rest_ended = dt_util.utcnow()
+        if planned and self.waiting_for_car:
+            self._note_goal()   # the charge goes on after the session, also past the plan's hours
         if (rest := self._rest(cmd)) is not None:
             cmd = rest
         else:
             cmd = self._manual(cmd)
             cmd = self._wake_after_hold(cmd)
-            cmd = self._fill_while_car_pauses(cmd)
-            cmd = self._charge_around_plan(cmd)
+            if not self.waiting_for_car:
+                cmd = self._fill_while_car_pauses(cmd)
+                cmd = self._charge_around_plan(cmd)
             if planned or cmd.reason == EARLY_REASON:
                 self._note_goal()
             cmd = self._charge_ahead(cmd)

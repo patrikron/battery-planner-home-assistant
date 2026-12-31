@@ -948,7 +948,7 @@ async def test_battery_rests_while_a_grid_reward_charges_the_car(hass):
     assert not coord._battery_asleep()
 
 
-async def test_grid_reward_goes_before_use_but_not_stop_or_grid_charge(hass):
+async def test_grid_reward_goes_before_use_but_not_stop(hass):
     coord, svc = await _reward_setup(hass)
     hass.states.async_set("binary_sensor.reward", "on")
     hass.states.async_set("sensor.car_e", "100.3")
@@ -958,7 +958,7 @@ async def test_grid_reward_goes_before_use_but_not_stop_or_grid_charge(hass):
     await coord.async_set_manual("use")
     assert coord._command.discharge_pct == 0 and coord.manual == "use"
     assert coord.state["plan"][0]["reward_rest"]
-    assert coord._rest(Command(BATTERY_FIRST, charge_pct=30)) is None          # a planned grid charge goes on
+    assert coord._rest(Command(BATTERY_FIRST, charge_pct=30)).priority == LOAD_FIRST   # the car goes first
     held = coord._rest(Command(hold_stop_pct=59, reason="sparar"))
     assert held.hold_stop_pct == 59 and held.discharge_pct == 0                # still above the stop level
     assert coord._rest(Command(hold_stop_pct=60)).discharge_pct is None        # already down at it
@@ -988,6 +988,81 @@ async def test_battery_is_used_again_when_the_car_stops_during_the_session(hass)
     # A slow meter (every 2 min) is given longer
     coord._car_samples = [(now - timedelta(seconds=120 * k), 100 - k * 0.2) for k in (3, 2, 1)]
     assert coord._reward_charging()
+
+
+async def _waiting_setup(hass, **extra):
+    """As _reward_setup(), with a plan that charges the battery from the grid now."""
+    coord, svc = await _reward_setup(hass)
+    entry = coord.entry
+    hass.states.async_set("sensor.reason", "unknown")
+    hass.config_entries.async_update_entry(entry, options={**entry.options, **extra})
+    await hass.async_block_till_done()
+    coord = hass.data[DOMAIN][entry.entry_id]
+    charge = Command(BATTERY_FIRST, "00:00", "23:59", charge_pct=30, stop_pct=90, charge_kw=3.0, reason="laddar")
+    coord._make_command = lambda plan_ok: charge
+
+    async def no_refresh():
+        return None
+    coord.async_request_refresh = no_refresh
+    await coord._async_control()
+    assert coord._command.priority == BATTERY_FIRST and not coord.waiting_for_car
+    for s in svc.values():
+        s.clear()
+    return coord, svc
+
+
+def _later(minutes):
+    return patch("custom_components.battery_planner.coordinator.dt_util.utcnow",
+                 return_value=dt_util.utcnow() + timedelta(minutes=minutes))
+
+
+async def test_grid_charge_waits_while_a_grid_reward_wants_the_car(hass):
+    coord, svc = await _waiting_setup(hass)
+    # Waits at once, before the car has started
+    hass.states.async_set("binary_sensor.reward", "on")
+    await hass.async_block_till_done()
+    assert coord.waiting_for_car and coord._command.priority == LOAD_FIRST
+    assert coord._command.discharge_pct == 0 and "väntar med nätladdningen" in coord._command.reason
+    assert _calls(svc)[f"select.{P}_battery_first_grid_charge"] == "Disabled"
+    assert coord._planned_grid_kw(dt_util.now()) == 0
+    # Without a reason the wait is short when the car does not start
+    with _later(4):
+        await coord._check_fill()
+        assert not coord.waiting_for_car and coord._command.priority == BATTERY_FIRST
+    # It starts after all: wait until the session ends, then go on at once
+    hass.states.async_set("sensor.car_e", "100.3")
+    await hass.async_block_till_done()
+    assert coord.waiting_for_car and coord._command.priority == LOAD_FIRST
+    hass.states.async_set("binary_sensor.reward", "off")
+    await hass.async_block_till_done()
+    assert not coord.waiting_for_car and coord._command.priority == BATTERY_FIRST
+
+
+async def test_grid_charge_waits_for_excess_but_not_shortage(hass):
+    coord, _svc = await _waiting_setup(hass, grid_reward_reason_entity="sensor.reason")
+    hass.states.async_set("sensor.reason", "shortage")
+    hass.states.async_set("binary_sensor.reward", "on")
+    await hass.async_block_till_done()
+    assert not coord.waiting_for_car and coord._command.priority == BATTERY_FIRST
+    # The reason can change within one session
+    hass.states.async_set("sensor.reason", "excess")
+    await hass.async_block_till_done()
+    assert coord.waiting_for_car and coord._command.priority == LOAD_FIRST
+    with _later(9):
+        assert coord._reward_wants_car()
+    with _later(11):                    # the car never came: the battery is not blocked
+        assert not coord._reward_wants_car()
+    hass.states.async_set("sensor.reason", "shortage")
+    await hass.async_block_till_done()
+    assert not coord.waiting_for_car and coord._command.priority == BATTERY_FIRST
+
+
+async def test_no_wait_when_the_car_is_unplugged(hass):
+    hass.states.async_set("binary_sensor.plug", "off")
+    coord, _svc = await _waiting_setup(hass, car_plug_entity="binary_sensor.plug")
+    hass.states.async_set("binary_sensor.reward", "on")
+    await hass.async_block_till_done()
+    assert not coord.waiting_for_car and coord._command.priority == BATTERY_FIRST
 
 
 async def test_grid_reward_writes_nothing_in_shadow_mode(hass):
