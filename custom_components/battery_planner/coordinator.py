@@ -2004,6 +2004,12 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         wear = day.get("real_wear", 0.0) if self._opt(CONF_REAL_WEAR) else 0.0
         return round(day["real"] - day.get("real_idle", 0.0) - wear, 3)
 
+    def _real_from(self) -> str | None:
+        """The first day with a measured real battery; the days before it only had the virtual one."""
+        if not self._opt(CONF_BATT_IN_ENTITY):
+            return None
+        return min((k for k, v in self.state["days"].items() if "real" in v), default=None)
+
     def _migrate_real_stock(self, hist, bp: BatteryParams) -> bool:
         """Value the energy in the real battery when upgrading from <= 0.19.1.
 
@@ -2217,17 +2223,34 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         days = self.state["days"]
         ym = today.strftime("%Y-%m")
 
+        real_from = self._real_from()
+        # From the first real day on, a day when the battery stood still saved nothing
+        real_net = {k: self._real_saving(v) or 0.0 for k, v in days.items() if real_from and k >= real_from}
+
         def scen(keys):
-            sel = [days[k] for k in keys if "solar" in days[k]]
+            keys = [k for k in keys if "solar" in days[k]]
+            sel = [days[k] for k in keys]
             if not sel:
                 return {}
             has_grid = all("grid" in d for d in sel)
-            return {
+            solar = sum(d["solar"] for d in sel)
+            info = {
                 "bara_nat": round(sum(d["grid"] for d in sel), 1) if has_grid else None,
-                "sol": round(sum(d["solar"] for d in sel), 1),
+                "sol": round(solar, 1),
                 "sol_batteri": round(sum(d["batt"] for d in sel), 1),
                 "dagar": len(sel),
             }
+            real = [k for k in keys if k in real_net]
+            if real:
+                # What the real battery saved. The virtual battery's days before it are kept apart
+                shadow = [days[k] for k in keys if k not in real_net]
+                saved = sum(real_net[k] for k in real)
+                info.update({
+                    "sol_batteri": round(solar - saved, 1),
+                    "batteri_kr": round(saved, 2), "batteri_dagar": len(real), "batteri_fran": real_from,
+                    "skugga_kr": round(sum(d["solar"] - d["batt"] for d in shadow), 2), "skugga_dagar": len(shadow),
+                })
+            return info
 
         # What today has booked so far: the same figure as the card's "Sparat idag"
         real_today = self._real_saving(days.get(today.isoformat(), {})) if self.controlling else None
@@ -2238,7 +2261,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "manad": scen([k for k in days if k.startswith(ym)]),
                 "totalt": scen(list(days)),
             },
-            "days": {k: days[k] for k in sorted(days)[-31:]},
+            "days": {k: {**days[k], "real_net": real_net[k]} if k in real_net else days[k] for k in sorted(days)[-31:]},
             "solar": getattr(self, "_solar_info", {}),
             "health": self._health(days),
             "guard": self._guard_summary(),
