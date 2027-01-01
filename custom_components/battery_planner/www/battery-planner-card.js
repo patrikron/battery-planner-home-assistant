@@ -18,7 +18,7 @@
  * type: custom:battery-planner-health-card     solprognosens källa och batteriets slitage
  * entity: sensor.batteriplanerare_plan   (valfri, standard)
  */
-const CARD_VERSION = "0.31.0";
+const CARD_VERSION = "0.32.0";
 
 const C = {
   bg: "var(--ha-card-background, var(--card-background-color, #14161b))",
@@ -847,7 +847,8 @@ class BatteryPlannerCard extends HTMLElement {
       if (p.natladdning_kwh > 0.01) rows.push(row("Laddning från nätet", kwh(p.natladdning_kwh), signed(-p.natladdning_kr)));
       if (p.sol_kwh > 0.01) rows.push(row("Sol till batteriet", `${kwh(p.sol_kwh)} som annars sålts`, signed(-p.sol_kr)));
       if (p.slitage_kr > 0.004) rows.push(row("Slitage", `${(b.slitage_kr_kwh || 0).toLocaleString("sv-SE")} kr per urladdad kWh`, signed(-p.slitage_kr)));
-      if (p.egenforbrukning_kr > 0.004) rows.push(row("Batteriets egen förbrukning", `vaket ${Math.round(p.vaken_h || 0)} h à ${b.egenforbrukning_w} W`, signed(-p.egenforbrukning_kr)));
+      const sunH = Math.round(p.vaken_sol_h || 0);
+      if (p.egenforbrukning_kr > 0.004) rows.push(row("Batteriets egen förbrukning", `vaket ${Math.round(p.vaken_h || 0)} h${sunH ? " utan sol" : ""} à ${b.egenforbrukning_w} W${sunH ? `, ${sunH} h med sol räknas inte` : ""}`, signed(-p.egenforbrukning_kr)));
       if (Math.abs(p.lager_kr || 0) > 0.004) rows.push(row(
         (p.lager_kr || 0) > 0 ? "El som sparas i batteriet" : "Laddkostnad för elen som används",
         (p.lager_kr || 0) > 0 ? "räknas till vad den kostade att ladda" : "betald när batteriet laddades", signed(p.lager_kr)));
