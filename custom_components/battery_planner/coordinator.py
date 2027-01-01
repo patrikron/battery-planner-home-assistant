@@ -1734,6 +1734,9 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             load = [max(0.0, n) for n in net]
             surplus = [max(0.0, -n) for n in net]
         room = [self.grid_room(t, l) for t, l in zip(horizon, load)]
+        # Hours when the sun is expected to keep the inverter awake anyway: the battery's own
+        # consumption does not count in them, as in _book_real_costs()
+        sun = [v > SUN_W / 1000 for v in pv_fc] if gross else [v > 0.05 for v in surplus]
         self._solar_info = {
             "kalla": "solprognos" if gross else "export senaste veckan",
             "korrigering": round(ratio_pv, 2) if gross else None,
@@ -1767,13 +1770,13 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # The plan fills the battery in the cheapest known hours and keeps the energy
             result = await self.hass.async_add_executor_job(
                 partial(optimize, price, sell, load, surplus, room, soc_now, bp, tv, days=days, run_days=run_days,
-                        awake_now=awake_now, run_grid=run_grid)
+                        awake_now=awake_now, run_grid=run_grid, sun=sun)
             )
         if manual and manual != "charge":
             # A planned grid charge ends "Stoppa"/"Använd batteriet", so the new energy is used as planned
             result = await self.hass.async_add_executor_job(
                 partial(optimize, price, sell, load, surplus, room, soc_now, bp, tv, days=days, run_days=run_days,
-                        awake_now=awake_now, run_grid=run_grid)
+                        awake_now=awake_now, run_grid=run_grid, sun=sun)
             )
             if result.hours and result.hours[0].grid_charge >= MIN_GRID_KWH:
                 self.state["control"]["manual"] = None
@@ -1786,15 +1789,15 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # "Sälj nu" sells this hour, and "Stoppa"/"Använd batteriet" decide it by hand;
             # the rest of the horizon is planned from what is left
             if manual:
-                first = manual_hour(soc_now, price[0], sell[0], load[0], surplus[0], bp, manual == "use")
+                first = manual_hour(soc_now, price[0], sell[0], load[0], surplus[0], bp, manual == "use", sun[0])
             else:
                 share = float(self.state["sell_now"].get("share", 1.0))
-                first = sell_hour(soc_now, price[0], sell[0], load[0], surplus[0], bp, share)
+                first = sell_hour(soc_now, price[0], sell[0], load[0], surplus[0], bp, share, sun[0])
             rest = await self.hass.async_add_executor_job(
                 partial(optimize, price[1:], sell[1:], load[1:], surplus[1:], room[1:], first.soc_end, bp, tv,
                         days=days[1:] if days else None, run_days=run_days,
                         awake_now=first.action != "idle",
-                        run_grid=run_grid[1:] if run_grid else None)
+                        run_grid=run_grid[1:] if run_grid else None, sun=sun[1:])
             )
             for k, hp in enumerate(rest.hours, start=1):
                 hp.index = k
@@ -1805,18 +1808,18 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         elif result is None:
             result = await self.hass.async_add_executor_job(
                 partial(optimize, price, sell, load, surplus, room, soc_now, bp, tv, days=days, run_days=run_days,
-                        awake_now=awake_now, run_grid=run_grid)
+                        awake_now=awake_now, run_grid=run_grid, sun=sun)
             )
         resting = (self._reward_charging() and self.manual != "stop" and bool(result.hours)
                    and result.hours[0].to_load + result.hours[0].to_grid > 0.05)
         if resting:
             # The battery rests this hour; plan the rest of the horizon with what it keeps
-            first = manual_hour(soc_now, price[0], sell[0], load[0], surplus[0], bp, False)
+            first = manual_hour(soc_now, price[0], sell[0], load[0], surplus[0], bp, False, sun[0])
             rest = await self.hass.async_add_executor_job(
                 partial(optimize, price[1:], sell[1:], load[1:], surplus[1:], room[1:], first.soc_end, bp, tv,
                         days=days[1:] if days else None, run_days=run_days,
                         awake_now=first.action != "idle",
-                        run_grid=run_grid[1:] if run_grid else None)
+                        run_grid=run_grid[1:] if run_grid else None, sun=sun[1:])
             )
             for k, hp in enumerate(rest.hours, start=1):
                 hp.index = k
@@ -1864,7 +1867,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._saving_rest_today = expected_saving(
             result.hours[:n], soc_virtual, stock["kwh"], stock["value"],
             price[:n], sell[:n], load[:n], surplus[:n], room[:n], bp,
-            parts=self._saving_parts, part_of=lambda k: 0,
+            parts=self._saving_parts, part_of=lambda k: 0, sun=sun,
         )
         # Tomorrow as the plan expects it, once the whole day is in the horizon. The saving is
         # cumulative, so tomorrow is the first n + m hours minus the rest of today.
@@ -1875,12 +1878,12 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._saving_tomorrow = expected_saving(
                 result.hours[:k], soc_virtual, stock["kwh"], stock["value"],
                 price[:k], sell[:k], load[:k], surplus[:k], room[:k], bp,
-                parts=self._saving_parts, part_of=lambda i: 1 if i >= n else None,
+                parts=self._saving_parts, part_of=lambda i: 1 if i >= n else None, sun=sun,
             ) - self._saving_rest_today
         # The whole horizon, counted the same way: energy left in the battery when the known
         # prices end keeps what it cost, so charging for later is not shown as a loss
         self._saving_ahead = expected_saving(
-            result.hours, soc_virtual, stock["kwh"], stock["value"], price, sell, load, surplus, room, bp,
+            result.hours, soc_virtual, stock["kwh"], stock["value"], price, sell, load, surplus, room, bp, sun=sun,
         )
         # A day the battery is kept because using it gained too little ("Minsta vinst"): what
         # using it would have looked like, for the card's details box
@@ -1892,7 +1895,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             expected_saving(
                 alt[:k], soc_virtual, stock["kwh"], stock["value"],
                 price[:k], sell[:k], load[:k], surplus[:k], room[:k], bp,
-                parts=alt_parts, part_of=lambda i: 0 if i >= n else None,
+                parts=alt_parts, part_of=lambda i: 0 if i >= n else None, sun=sun,
             )
             gain = next((d["vinst"] for d in result.use_skipped if d["dag"] == str(tomorrow)), None)
             self._saving_alt = {**{key: round(v, 2) for key, v in alt_parts[0].items()},
@@ -1901,7 +1904,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._charge_alt = None
         if result.hours and not by_hand and not resting and not any(hp.grid_charge > 0.05 for hp in result.hours):
             alt = await self.hass.async_add_executor_job(
-                partial(grid_alternative, price, sell, load, surplus, room, soc_now, bp, tv, result, awake_now)
+                partial(grid_alternative, price, sell, load, surplus, room, soc_now, bp, tv, result, awake_now, sun)
             )
             info = {"grans": bp.min_grid_gain, "vacka": bp.wake_cost}
             if (pair := best_price_pair(price, load, surplus, room, bp)) is not None:
@@ -1914,7 +1917,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 alt_parts = [{}]
                 expected_saving(
                     alt["hours"], soc_virtual, stock["kwh"], stock["value"], price, sell, load, surplus, room, bp,
-                    parts=alt_parts, part_of=lambda i: 0,
+                    parts=alt_parts, part_of=lambda i: 0, sun=sun,
                 )
                 info.update({key: round(v, 2) for key, v in alt_parts[0].items()})
                 info["laddar"] = spans([hp.grid_charge for hp in alt["hours"]], horizon)
@@ -2159,8 +2162,9 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 stock["kwh"], stock["value"], soc - bp.lo, cost_with - cost_without
             )
             cost_with -= d_value
-            # The battery's own consumption, drawn every hour it is awake (asleep at the reserve)
-            idle = hour_idle(price, bp, soc_before, soc)
+            # The battery's own consumption, drawn every hour it is awake (asleep at the reserve).
+            # The sun keeps the inverter awake anyway, so hours with sun do not count
+            idle = hour_idle(price, bp, soc_before, soc, 0.0 if hist.get(t, {}).get("sun") else 1.0)
             cost_with += idle
             # What the battery actually did this hour, split the same way as apply_hour()
             drawn = max(0.0, soc - soc_before) / bp.eff_charge

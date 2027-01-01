@@ -138,3 +138,28 @@ def test_saving_breakdown_adds_up():
         assert abs(items - p["besparing_kr"]) < 1e-9
     assert parts[0]["natladdning_kwh"] + parts[0]["sol_kwh"] > 0
     assert parts[1]["till_huset_kwh"] > 0 and parts[1]["vaken_h"] > 0
+
+
+def test_own_consumption_does_not_count_when_the_sun_shines():
+    from custom_components.battery_planner.optimizer import HourPlan, idle_share, manual_hour
+    bp = _bp(0.2)
+    assert idle_share(None, 0) == 1 and idle_share([True, False], 0) == 0 and idle_share([True, False], 1) == 1
+    # Two hours that hold the battery above the reserve, then the same with sun in the first
+    held = [HourPlan(0, 5.0, 5.0), HourPlan(1, 5.0, 5.0)]
+    args = (held, 5.0, 5.0 - bp.lo, 0.0, [2.0] * 2, [0.5] * 2, [1.0] * 2, [0.0] * 2, [11.0] * 2, bp)
+    assert abs(expected_saving(*args) + 0.8) < 1e-9
+    parts = [{}]
+    assert abs(expected_saving(*args, parts=parts, part_of=lambda k: 0, sun=[True, False]) + 0.4) < 1e-9
+    assert parts[0]["vaken_h"] == 1 and parts[0]["vaken_sol_h"] == 1
+    dark, sunny = (manual_hour(5.0, 2.0, 0.5, 1.0, 0.0, bp, False, s).cost for s in (False, True))
+    assert abs(dark - sunny - 0.4) < 1e-9
+
+
+def test_plan_charges_when_sunny_waiting_hours_are_free():
+    # Cheap hour, six hours of waiting, one dear hour: the wait costs more than the gain in the dark
+    price, n = [1.0] + [2.0] * 6 + [2.5], 8
+    bp = _bp(0.3)
+    args = (price, [0.5] * n, [0.0] * 7 + [2.0], [0.0] * n, [11.0] * n, bp.lo, bp, 0.0)
+    assert sum(h.grid_charge for h in optimize(*args).hours) == 0
+    sunny = optimize(*args, sun=[False] + [True] * 6 + [False])
+    assert sum(h.grid_charge for h in sunny.hours) > 1
