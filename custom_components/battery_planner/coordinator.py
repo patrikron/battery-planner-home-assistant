@@ -52,7 +52,7 @@ from .forecast import (
     hours_since_fire, learn_fire_factors, typical_fire_hours, update_correction,
 )
 from .optimizer import (
-    BatteryParams, HourPlan, PlanResult, apply_hour, default_terminal_value, expected_saving, saved_value, hour_idle, manual_hour, optimize, sell_hour, spare_energy,
+    BatteryParams, HourPlan, PlanResult, apply_hour, best_price_pair, default_terminal_value, expected_saving, grid_alternative, saved_value, hour_idle, manual_hour, optimize, sell_hour, spare_energy,
     idle_cost, real_stock_step, stock_step, without_battery,
 )
 from .phase_guard import PhaseGuard, imbalance_factors, kw_to_phase_a, phase_a_to_kw, room_kwh
@@ -1123,6 +1123,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         out = {"idag": {**rounded(parts[0]), "bokfort_kr": round(booked_today, 2)},
                "imorgon": rounded(parts[1]) if getattr(self, "_saving_tomorrow", None) is not None else None,
                "imorgon_om_anvant": getattr(self, "_saving_alt", None),
+               "om_natladdat": getattr(self, "_charge_alt", None),
                "egenforbrukning_w": round(bp.idle_kw * 1000), "slitage_kr_kwh": bp.wear_cost,
                "verkningsgrad_pct": round(100 * bp.eff_charge * bp.eff_discharge)}
         return out
@@ -1896,6 +1897,31 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             gain = next((d["vinst"] for d in result.use_skipped if d["dag"] == str(tomorrow)), None)
             self._saving_alt = {**{key: round(v, 2) for key, v in alt_parts[0].items()},
                                 "vinst_mot_att_spara": gain, "grans": bp.min_grid_gain}
+        # No grid charging in the plan: what the best charge would have given, for the same box
+        self._charge_alt = None
+        if result.hours and not by_hand and not resting and not any(hp.grid_charge > 0.05 for hp in result.hours):
+            alt = await self.hass.async_add_executor_job(
+                partial(grid_alternative, price, sell, load, surplus, room, soc_now, bp, tv, result, awake_now)
+            )
+            info = {"grans": bp.min_grid_gain, "vacka": bp.wake_cost}
+            if (pair := best_price_pair(price, load, surplus, room, bp)) is not None:
+                info["pris"] = {
+                    "kop": horizon[pair["buy"]].isoformat(), "kop_kr": round(price[pair["buy"]], 2),
+                    "kostar_kr": round(pair["cost"], 2),
+                    "anvand": horizon[pair["use"]].isoformat(), "anvand_kr": round(price[pair["use"]], 2),
+                }
+            if alt is not None:
+                alt_parts = [{}]
+                expected_saving(
+                    alt["hours"], soc_virtual, stock["kwh"], stock["value"], price, sell, load, surplus, room, bp,
+                    parts=alt_parts, part_of=lambda i: 0,
+                )
+                info.update({key: round(v, 2) for key, v in alt_parts[0].items()})
+                info["laddar"] = spans([hp.grid_charge for hp in alt["hours"]], horizon)
+                info["anvands"] = spans([hp.to_load + hp.to_grid for hp in alt["hours"]], horizon)
+                info["vinst"] = round(alt["gain"], 2)
+                info["utan_kr"] = round(self._saving_ahead, 2)
+            self._charge_alt = info
         # Snapshot of the day's forecast, taken at the first plan after midnight
         today = now_h.date().isoformat()
         day = self.state["days"].setdefault(today, {})
