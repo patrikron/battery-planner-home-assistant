@@ -12,7 +12,8 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 from custom_components.battery_planner.const import DOMAIN
 from custom_components.battery_planner.coordinator import BatteryPlannerCoordinator
 from custom_components.battery_planner.optimizer import (
-    BatteryParams, HourPlan, awake, expected_saving, hour_idle, idle_cost, optimize, sell_hour,
+    BatteryParams, HourPlan, apply_hour, awake, expected_saving, hour_idle, idle_cost, manual_hour, optimize, sell_hour,
+    spare_energy,
 )
 
 PRICE = [1.0, 1.0, 3.0, 3.0, 1.5, 2.0]
@@ -79,7 +80,9 @@ def test_discharges_in_a_block_and_then_sleeps():
 def test_sell_hour_and_expected_saving_take_off_idle():
     a = sell_hour(5.0, 3.0, 1.0, 1.0, 0.0, _bp())
     b = sell_hour(5.0, 3.0, 1.0, 1.0, 0.0, _bp(0.5))
-    assert abs(b.cost - a.cost - 1.5) < 1e-9
+    # The battery feeds itself first and sells that much less
+    assert b.soc_end == a.soc_end and abs(a.to_grid - b.to_grid - 0.5) < 1e-9 and b.own == 0.5
+    assert abs(b.cost - a.cost - 0.5) < 1e-9
     hours = [HourPlan(0, 5.0, 5.0), HourPlan(1, 5.0, 5.0)]
     args = (hours, 5.0, 0.0, 0.0, [2.0, 3.0], [0.0, 0.0], [1.0, 1.0], [0.0, 0.0], [11.0, 11.0])
     assert abs(expected_saving(*args, _bp()) - expected_saving(*args, _bp(0.2)) - 0.2 * 5.0) < 1e-9
@@ -163,3 +166,46 @@ def test_plan_charges_when_sunny_waiting_hours_are_free():
     assert sum(h.grid_charge for h in optimize(*args).hours) == 0
     sunny = optimize(*args, sun=[False] + [True] * 6 + [False])
     assert sum(h.grid_charge for h in sunny.hours) > 1
+
+
+def test_own_consumption_empties_the_battery():
+    """A discharging battery feeds itself too, so a flat load empties it sooner than the load alone."""
+    n = 12
+    args = ([3.0] * n, [0.3] * n, [0.6] * n, [0.0] * n, [0.0] * n, 7.0)
+    hours = {kw: optimize(*args, _bp(kw), terminal_value=0.0).hours for kw in (0.0, 0.2)}
+    used = {kw: sum(h.to_load for h in hs) for kw, hs in hours.items()}
+    assert hours[0.2][-1].soc_end < hours[0.0][-1].soc_end + 1e-9
+    assert max(h.to_load for h in hours[0.2]) <= 0.6 + 1e-9
+    for h in hours[0.2]:
+        if h.to_load > 0:
+            assert abs((h.soc_start - h.soc_end) * 0.95 - h.to_load - h.own) < 1e-9 and h.own == 0.2
+    empty = {kw: next((h.index for h in hs if h.soc_end <= 1.0 + 1e-9), n) for kw, hs in hours.items()}
+    assert empty[0.2] < empty[0.0] and used[0.2] < used[0.0]
+
+
+def test_simulated_hour_takes_own_consumption_from_the_battery():
+    bp = _bp(0.2)
+    hp = HourPlan(0, 5.0, 4.0, to_load=0.95)
+    det = {}
+    soc, cost_with, _ = apply_hour(hp, 5.0, 3.0, 1.0, 1.0, 0.0, 10.0, bp, det)
+    assert det["own"] == 0.2 and det["to_load"] == 1.0
+    assert abs(soc - (5.0 - 1.2 / 0.95)) < 1e-9
+    assert abs(cost_with - 1.2 * bp.wear_cost) < 1e-9
+    # With sun the inverter is awake anyway, and never more than what is left above the reserve
+    assert abs(apply_hour(hp, 5.0, 3.0, 1.0, 1.0, 0.0, 10.0, bp, det, 0.0)[0] - (5.0 - 1.0 / 0.95)) < 1e-9
+    assert abs(apply_hour(hp, 1.1, 3.0, 1.0, 1.0, 0.0, 10.0, bp, det)[0] - 1.0) < 1e-9
+    assert abs(det["own"] - 0.095) < 1e-9 and det["to_load"] == 0.0
+
+
+def test_use_button_and_spare_energy_count_own_consumption():
+    bp = _bp(0.2)
+    h = manual_hour(5.0, 2.0, 0.5, 1.0, 0.0, bp, True)
+    assert h.to_load == 1.0 and h.own == 0.2 and abs(h.soc_end - (5.0 - 1.2 / 0.95)) < 1e-9
+    plain = manual_hour(5.0, 2.0, 0.5, 1.0, 0.0, _bp(), True)
+    assert abs(spare_energy([plain], 5.0, bp)[0] - spare_energy([h], 5.0, bp)[0] - 0.2) < 1e-9
+
+
+def test_an_hour_is_never_used_only_to_feed_the_battery():
+    # 0.3 kW needs more than the smallest step: nothing would be left for the house
+    plan = optimize([3.0] * 4, [0.3] * 4, [0.1] * 4, [0.0] * 4, [0.0] * 4, 3.0, _bp(0.3), terminal_value=0.0)
+    assert all(h.to_load > 0.05 or h.soc_end == h.soc_start for h in plan.hours)
