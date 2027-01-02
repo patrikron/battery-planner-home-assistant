@@ -1167,3 +1167,29 @@ async def test_charge_cheap_goes_before_the_limit(hass):
     assert await bought() > 3.5
     coord.state["control"]["manual"] = None
     assert await bought() < 0.05            # the button is off: the limit counts again
+
+
+async def test_shows_the_charge_that_was_left_out_beside_a_larger_one(hass):
+    entry, _svc = await _setup(hass, CONTROL_GRID_CHARGE)
+    hass.states.async_set("sensor.soc", "25")
+    hass.config_entries.async_update_entry(entry, options={
+        **entry.data, "capacity_kwh": 12, "min_soc_pct": 25, "max_charge_kw": 10, "main_fuse_a": 25, "wear_cost": 0.15, "wake_gain_kr": 0,
+        "min_grid_gain_kr": 8, "soc_entity": "sensor.soc"})
+    await hass.async_block_till_done()
+    coord = hass.data[DOMAIN][entry.entry_id]
+    # Cheap now, one dear hour, cheap again and then dear for the rest of the time
+    h0 = dt_util.now().hour
+    prices = [1.0 if k - h0 in (0, 1, 3, 4) else 2.7 if k - h0 == 2 else 3.0 for k in range(48)]
+    hass.states.async_set("sensor.price", "1.0", {"raw_today": _raw(0, prices[:24]), "raw_tomorrow": _raw(1, prices[24:])})
+    now_h = dt_util.now().replace(minute=0, second=0, microsecond=0)
+    hist = {now_h - timedelta(hours=i): {"imp": 1.0, "exp": 0.0, "heat": 0.0, "out": None, "fire": None}
+            for i in range(1, 24 * 28)}
+    with patch.object(type(coord), "_history", return_value=hist):
+        await coord.async_refresh()
+    await hass.async_block_till_done()
+    assert coord.last_update_success
+    gain = hass.states.get("sensor.batteriplanerare_plan").attributes["natladdning_vinst"]
+    (left,) = gain["hoppade_laddningar"]
+    assert now_h <= dt_util.parse_datetime(left["start"]) < dt_util.parse_datetime(left["end"]) <= now_h + timedelta(hours=2)
+    assert 0 < left["vinst"] < 8 < gain["vinst"] and not gain["hoppad"]
+    assert coord._command.priority == LOAD_FIRST

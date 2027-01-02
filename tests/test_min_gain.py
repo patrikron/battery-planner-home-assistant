@@ -175,3 +175,70 @@ def test_no_alternative_when_the_plan_charges():
     price, sell, load, surplus, room = _day(1.5)
     plan = optimize(price, sell, load, surplus, room, 3.0, _bp(), 1.0)
     assert plan.grid_alt is None and grid_alternative(price, sell, load, surplus, room, 3.0, _bp(), 1.0, plan) is None
+
+
+# ---------- each charge for itself ----------
+def _bought(plan, a=0, z=None):
+    return sum(h.grid_charge for h in plan.hours[a:z])
+
+
+def _two(limit, room=(3, 0, 9, 0), **kw):
+    bp = BatteryParams(capacity_kwh=30, min_soc=0.1, eff_charge=0.97, eff_discharge=0.97, wear_cost=0.15,
+                       idle_kw=0.16, wake_cost=1.0, min_grid_gain=limit)
+    return optimize([1, 2, 1, 3], [0] * 4, [0, 3, 0, 9], [0] * 4, list(room), bp.lo, bp, 0.0, **kw)
+
+
+def test_a_small_charge_is_left_out_beside_a_large_one():
+    assert _bought(_two(0), 0, 1) > 2.5
+    plan = _two(8)
+    assert _bought(plan, 0, 2) == 0 and _bought(plan, 2) > 8
+    assert not plan.grid_skipped and 14 < plan.grid_gain < 14.2
+    (d,) = plan.grid_dropped
+    assert (d["from"], d["to"]) == (0, 1) and 2.3 < d["gain"] < 2.4 and d["kwh"] > 2.5
+    both = _two(2)
+    assert _bought(both, 0, 1) > 2.5 and not both.grid_dropped     # the small one gains 2.35
+
+
+def test_charges_that_pass_only_together_are_both_left_out():
+    plan = _two(15)                                                # 16.44 together, 14.10 and 2.35 alone
+    assert _bought(plan) == 0 and plan.grid_skipped
+    assert 14 < plan.grid_gain < 14.2 and _bought(plan, 2) == 0    # reported like a plan under the limit
+    assert len(plan.grid_dropped) == 1 and sum(h.grid_charge for h in plan.grid_alt) > 8
+
+
+def test_charges_that_can_replace_each_other_are_not_both_left_out():
+    # Either charge can serve the last hours, so each gains little beside the other, but one is needed
+    price = [1.0, 1.0, 1.4, 1.0, 1.0, 3.0, 3.0, 3.0]
+    n = len(price)
+    bp = _bp(min_grid_gain=8)
+    plan = optimize(price, [0.0] * n, [0, 0, 1, 0, 0, 3, 3, 3], [0.0] * n, [11.0] * n, bp.lo, bp, 0.0)
+    assert _bought(plan) > 8 and plan.grid_gain > 8 and not plan.grid_skipped
+
+
+def test_a_pause_does_not_split_a_charge():
+    # A car takes the room in the middle of the night: one charge, although each half gains less
+    price, n = [1.0] * 5 + [2.6] * 5, 10
+    bp = _bp(min_grid_gain=8)
+    plan = optimize(price, [0.0] * n, [0] * 5 + [2.0] * 5, [0.0] * n, [5, 0, 0, 0, 5] + [0] * 5, bp.lo, bp, 0.0)
+    assert plan.hours[0].grid_charge > 1 and plan.hours[4].grid_charge > 1 and not plan.grid_dropped
+
+
+def test_a_small_charge_that_began_goes_on_beside_a_large_one():
+    plan = _two(8, run_grid=[True, True, True, True])
+    assert _bought(plan, 0, 1) > 2.5 and _bought(plan, 2) > 8
+    assert plan.grid_run and not plan.grid_dropped and not plan.grid_skipped
+    # Not in the hours it may no longer go on, and a later small charge is no part of it
+    assert _bought(_two(8, run_grid=[False] * 4), 0, 2) == 0
+    bp = _bp(min_grid_gain=8)
+    later = optimize([1, 3, 1, 2], [0] * 4, [0, 9, 0, 3], [0] * 4, [9, 0, 3, 0], bp.lo, bp, 0.0, run_grid=[True] * 4)
+    assert _bought(later, 0, 1) > 4 and _bought(later, 2) == 0 and len(later.grid_dropped) == 1
+
+
+def test_many_charges_over_two_days_are_planned_fast():
+    import time
+    price = ([1.0] * 4 + [2.2] * 4) * 6
+    n = len(price)
+    t = time.monotonic()
+    plan = optimize(price, [0.3] * n, [1.5] * n, [0.0] * n, [8.0] * n, 3.0, _bp(min_grid_gain=8), 1.0)
+    assert time.monotonic() - t < 20
+    assert all(d["gain"] < 8 for d in plan.grid_dropped)

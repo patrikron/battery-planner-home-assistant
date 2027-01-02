@@ -1878,9 +1878,13 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             for k, hp in enumerate(rest.hours, start=1):
                 hp.index = k
             result = replace(rest, hours=[first, *rest.hours], total_cost=first.cost + rest.total_cost,
+                             grid_dropped=[{**d, "from": d["from"] + 1, "to": d["to"] + 1} for d in rest.grid_dropped],
                              total_cost_without=first.cost_without + rest.total_cost_without)
         if not by_hand:
             self._note_grid_run(price, result, bp)
+        self._charges_dropped = [
+            {"start": horizon[d["from"]].isoformat(), "end": (horizon[d["to"] - 1] + timedelta(hours=1)).isoformat(),
+             "kwh": round(d["kwh"], 2), "vinst": round(d["gain"], 2)} for d in result.grid_dropped]
         if days and not by_hand:
             self._note_use_day(now_h.date(), result, bp)
         # Hours of the old plan that are not booked yet (at midnight the statistics for the hour
@@ -2412,6 +2416,8 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "vinst": None if result.grid_gain is None else round(result.grid_gain, 2),
                 "grans": self.params.min_grid_gain, "hoppad": result.grid_skipped,
                 "sparade_dagar": result.use_skipped,
+                # separate charges left out of a plan that charges at other times
+                "hoppade_laddningar": getattr(self, "_charges_dropped", []),
                 # under the limit, but the charge had begun and may finish
                 "laddar_klart": result.grid_run,
                 # today passed the limit and is allowed to finish

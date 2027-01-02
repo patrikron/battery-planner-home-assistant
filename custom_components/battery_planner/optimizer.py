@@ -79,6 +79,7 @@ class PlanResult:
     grid_gain: float | None = None  # kr the plan's grid charging gains over charging only from the sun
     grid_skipped: bool = False      # grid charging was left out because it gained less than bp.min_grid_gain
     grid_run: bool = False          # under the limit, but a charge that has begun may finish
+    grid_dropped: list = field(default_factory=list)  # separate charges left out: {"from", "to" (hour), "kwh", "gain"}
     use_skipped: list = field(default_factory=list)   # days the battery is kept: using it gained too little
     use_alt: dict = field(default_factory=dict)        # day -> the plan's hours had the battery been used that day
     grid_alt: list | None = None    # the hours of the plan with grid charging, when it was left out (grid_skipped)
@@ -292,15 +293,34 @@ def optimize(price, sell, load, surplus, grid_room, soc0: float, bp: BatteryPara
     return result
 
 
+def _charges(hours: list[HourPlan]) -> list[tuple[int, int]]:
+    """The separate grid charges of a plan, as spans (first, end) of hours.
+
+    Two charges are separate when the battery is used between them. A span is the whole time
+    between two uses, so a pause inside a charge (a car takes the room) does not split it."""
+    out, first = [], 0
+    for k in range(len(hours) + 1):
+        if k < len(hours) and hours[k].to_load + hours[k].to_grid <= 0.05:
+            continue
+        if any(hp.grid_charge > 0.05 for hp in hours[first:k]):
+            out.append((first, k))
+        first = k + 1
+    return out
+
+
 def _with_min_gain(price, sell, load, surplus, grid_room, soc0, bp, terminal_value, export_cap,
                    days=None, no_discharge=None, run_days=(), awake_now=False, run_grid=None,
                    sun=None) -> PlanResult:
-    """Keep the plan's grid charging only when it gains at least ``bp.min_grid_gain`` kr, and
+    """Keep each of the plan's grid charges only when it gains at least ``bp.min_grid_gain`` kr, and
     with ``days`` (a day key per hour) use the battery on a day only when that gains as much.
 
     A gain is the plan's cost (with the energy left at the end valued at ``terminal_value``)
     compared with the best plan without it: charging only from the sun, or keeping the battery
     that day. Losses, the battery's own consumption and wear are part of both costs.
+
+    A separate charge (see ``_charges()``) gains what the plan loses without it, when only the
+    other charges may buy more instead. The one that gains least is left out first and the rest
+    are checked again, since they are worth more without it.
 
     ``run_days`` are days that already passed the limit and have started to use the battery.
     They are not checked again: only what is left of the day would be compared with a limit
@@ -324,7 +344,7 @@ def _with_min_gain(price, sell, load, surplus, grid_room, soc0, bp, terminal_val
     nd = list(no_discharge) if no_discharge is not None else [False] * len(price)
     room = grid_room
     plan = run(room, nd)
-    gain, finishing, full = None, False, None
+    gain, finishing, full, dropped = None, False, None, []
     if any(hp.grid_charge > 0.05 for hp in plan.hours):
         solar_only = run([0.0] * len(price), nd)
         gain = total(solar_only) - total(plan)
@@ -335,6 +355,14 @@ def _with_min_gain(price, sell, load, surplus, grid_room, soc0, bp, terminal_val
                 room = [r if ok and k < used else 0.0 for k, (r, ok) in enumerate(zip(grid_room, run_grid))]
                 plan = run(room, nd)
                 finishing = any(hp.grid_charge > 0.05 for hp in plan.hours)
+        else:
+            plan, room, dropped, finishing = _drop_small_charges(
+                plan, solar_only, grid_room, run_grid, bp.min_grid_gain, lambda r: run(r, nd), total)
+            gain = total(solar_only) - total(plan)
+            if dropped and not any(hp.grid_charge > 0.05 for hp in plan.hours):
+                # Together they passed but none does alone: report the last one like a plan under the limit
+                last = dropped.pop()
+                gain, full = last["gain"], last["plan"]
     skipped_use, alt = [], {}
     if days is not None:
         # Keeping one day can move the use to another day, also to one already checked (energy
@@ -365,10 +393,45 @@ def _with_min_gain(price, sell, load, surplus, grid_room, soc0, bp, terminal_val
     plan.grid_gain = gain
     plan.grid_run = finishing
     plan.grid_skipped = gain is not None and gain < bp.min_grid_gain and not finishing
+    plan.grid_dropped = [{k: v for k, v in d.items() if k != "plan"} for d in dropped]
     plan.grid_alt = full.hours if plan.grid_skipped else None
     plan.use_skipped = skipped_use
     plan.use_alt = alt
     return plan
+
+
+def _drop_small_charges(plan, solar_only, grid_room, run_grid, limit, run, total):
+    """Leave out the separate charges that gain less than ``limit``. Returns the plan, the room it
+    was made with, what was left out (least first) and whether a charge that has begun goes on
+    under the limit (in the hours of ``run_grid``, see ``_with_min_gain()``)."""
+    room, dropped, finishing = grid_room, [], False
+    while spans := _charges(plan.hours):
+        if len(spans) == 1 and not dropped and not finishing:
+            break   # the only charge: already compared with charging from the sun
+        tries = []
+        for n, (a, z) in enumerate(spans):
+            if finishing and a == 0:
+                continue   # has begun and may finish
+            others = [span for m, span in enumerate(spans) if m != n]
+            only = [r if any(b <= k < y for b, y in others) else 0.0 for k, r in enumerate(room)]
+            trial = run(only) if others else solar_only
+            tries.append((total(trial) - total(plan), a, z, only, trial))
+        if not tries:
+            break
+        gain, a, z, only, trial = min(tries, key=lambda t: t[0])
+        if gain >= limit:
+            break
+        if a == 0 and run_grid is not None:
+            go_on = [r if k < z and run_grid[k] else o for k, (r, o) in enumerate(zip(room, only))]
+            rest = run(go_on)
+            if any(hp.grid_charge > 0.05 for hp in rest.hours[:z]):
+                plan, room, finishing = rest, go_on, True
+                continue
+        hrs = [k for k in range(a, z) if plan.hours[k].grid_charge > 0.05]
+        dropped.append({"from": hrs[0], "to": hrs[-1] + 1, "gain": gain, "plan": plan,
+                        "kwh": sum(plan.hours[k].grid_charge for k in hrs)})
+        plan, room = trial, only
+    return plan, room, dropped, finishing
 
 
 # Bonuses (kr per kWh delivered) tried by grid_alternative()
