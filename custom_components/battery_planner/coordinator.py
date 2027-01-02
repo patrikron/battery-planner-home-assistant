@@ -53,7 +53,7 @@ from .forecast import (
 )
 from .optimizer import (
     BatteryParams, HourPlan, PlanResult, apply_hour, best_price_pair, default_terminal_value, expected_saving, grid_alternative, saved_value, hour_idle, manual_hour, optimize, sell_hour, spare_energy,
-    idle_cost, real_stock_step, stock_step, without_battery,
+    idle_cost, own_cost, real_stock_step, stock_step, without_battery,
 )
 from .phase_guard import PhaseGuard, imbalance_factors, kw_to_phase_a, phase_a_to_kw, room_kwh
 
@@ -2232,10 +2232,12 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if row_gross and row.get("pv_raw") is not None:
                     self.state["pv_pairs"] = (self.state["pv_pairs"] + [[t.isoformat(), row["pv_raw"], hist[t]["pv"]]])[-24 * 10:]
             soc_before = soc
+            # The sun keeps the inverter awake anyway, so its own consumption does not count then
+            det, share = {}, 0.0 if hist.get(t, {}).get("sun") else 1.0
             # An hour sold with "Sälj nu" may export even when export is switched off
             bp_t = replace(bp, allow_export=True) if row and row.get("sell_now") else bp
             soc, cost_with, cost_without = apply_hour(
-                hp, soc, price, sell, load, surplus, self.grid_room(t, load), bp_t
+                hp, soc, price, sell, load, surplus, self.grid_room(t, load), bp_t, det, share
             )
             delivered = max(0.0, soc_before - soc) * bp.eff_discharge
             # Count the energy left in the battery at what it cost, so charging at night
@@ -2246,17 +2248,18 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             cost_with -= d_value
             # The battery's own consumption, drawn every hour it is awake (asleep at the reserve).
-            # The sun keeps the inverter awake anyway, so hours with sun do not count
-            idle = hour_idle(price, bp, soc_before, soc, 0.0 if hist.get(t, {}).get("sun") else 1.0)
+            # What a discharging battery supplied itself is already in the state of charge
+            idle = max(0.0, hour_idle(price, bp, soc_before, soc, share) - det["own"] * price)
             cost_with += idle
+            idle = own_cost(idle, d_value, det)
             # What the battery actually did this hour, split the same way as apply_hour()
             drawn = max(0.0, soc - soc_before) / bp.eff_charge
             solar_in = min(surplus, drawn)
-            to_load = min(load, delivered)
+            to_load = min(load, delivered - det["own"])
             self.state["hours"] = (self.state["hours"] + [{
                 "start": t.isoformat(), "price": round(price, 3), "sell": round(sell, 3),
                 "grid_charge": round(drawn - solar_in, 2), "solar_charge": round(solar_in, 2),
-                "to_load": round(to_load, 2), "to_grid": round(delivered - to_load, 2),
+                "to_load": round(to_load, 2), "to_grid": round(max(0.0, delivered - det["own"] - to_load), 2),
                 "soc_end": round(soc, 2), "saving": round(cost_without - cost_with, 2),
                 "cons": round(self._cons(hist[t]), 2),
                 "pv": None if hist[t].get("pv") is None else round(hist[t]["pv"], 2),

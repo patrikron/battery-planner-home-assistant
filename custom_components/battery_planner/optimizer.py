@@ -58,6 +58,7 @@ class HourPlan:
     solar_charge: float = 0.0      # kWh of solar surplus put into battery
     to_load: float = 0.0           # kWh delivered to the house
     to_grid: float = 0.0           # kWh sold from battery
+    own: float = 0.0               # kWh from the battery to its own consumption (inverter, BMS, heating)
     cost: float = 0.0              # cost this hour with battery
     cost_without: float = 0.0      # cost this hour without battery
     load_first: bool = False       # no import was forecast: the battery covers any shortfall (Load first)
@@ -121,8 +122,8 @@ def awake(soc_start: float, soc_end: float, bp: BatteryParams) -> bool:
 def idle_cost(price: float, bp: BatteryParams, share: float = 1.0) -> float:
     """What the battery system's own consumption (inverter, BMS, heating) costs in an awake hour.
 
-    It is counted at the hour's buy price: energy taken from the battery for it would otherwise
-    have replaced a purchase. Use ``hour_idle()`` for an hour where the battery may sleep.
+    It is counted at the hour's buy price. Use ``hour_idle()`` for an hour where the battery may
+    sleep, and ``own_use()`` for the part that a discharging battery supplies itself.
     """
     return bp.idle_kw * share * price
 
@@ -137,6 +138,12 @@ def hour_idle(price: float, bp: BatteryParams, soc_start: float, soc_end: float,
     ``share`` is 0 in an hour with sun (``idle_share()``).
     """
     return idle_cost(price, bp, share) if awake(soc_start, soc_end, bp) else 0.0
+
+
+def own_use(avail: float, bp: BatteryParams, share: float = 1.0) -> float:
+    """What a discharging battery supplies to its own consumption (kWh): it comes before the house,
+    so the battery empties that much faster. ``avail`` is what it can deliver this hour."""
+    return max(0.0, min(bp.idle_kw * share, avail))
 
 
 def idle_share(sun, h: int) -> float:
@@ -161,13 +168,17 @@ def _transition(a: float, b: float, h: int, price, sell, load, surplus, grid_roo
         if grid > grid_room[h] + 1e-9:
             return None
         cost = base + grid * p + solar * s + idle_cost(p, bp, share)  # charging: awake
-        return cost, (grid, solar, 0.0, 0.0)
+        return cost, (grid, solar, 0.0, 0.0, 0.0)
     if delta < -1e-9:
         if no_discharge is not None and no_discharge[h]:
             return None   # the battery is kept this day: using it gains too little
         delivered = -delta * bp.eff_discharge
         if delivered > bp.max_discharge_kw + 1e-9:
             return None
+        own = own_use(delivered, bp, share)
+        out, delivered = delivered, delivered - own
+        if own and delivered <= 0.05:
+            return None   # only the own consumption: that hour holds the battery
         to_load = min(L, delivered)
         to_grid = delivered - to_load
         if to_grid > 1e-6 and not bp.allow_export:
@@ -176,9 +187,10 @@ def _transition(a: float, b: float, h: int, price, sell, load, surplus, grid_roo
             return None
         if bp.export_limit_kwh is not None and to_grid > 1e-6 and to_grid + S > bp.export_limit_kwh + 1e-9:
             return None
-        cost = base - to_load * p - to_grid * s + delivered * bp.wear_cost + idle_cost(p, bp, share)  # discharging: awake
-        return cost, (0.0, 0.0, to_load, to_grid)
-    return base + hour_idle(p, bp, a, b, share), (0.0, 0.0, 0.0, 0.0)
+        # Discharging: awake, and the own consumption is taken from the battery
+        cost = base - to_load * p - to_grid * s + out * bp.wear_cost + idle_cost(p, bp, share) - own * p
+        return cost, (0.0, 0.0, to_load, to_grid, own)
+    return base + hour_idle(p, bp, a, b, share), (0.0, 0.0, 0.0, 0.0, 0.0)
 
 
 def default_terminal_value(price, bp: BatteryParams) -> float:
@@ -282,9 +294,9 @@ def optimize(price, sell, load, surplus, grid_room, soc0: float, bp: BatteryPara
         j = choice[h][up][i]
         a, b = levels[i], levels[j]
         t = _transition(a, b, h, price, sell, load, surplus, grid_room, bp, export_cap, no_discharge, sun)
-        cost, (grid, solar, to_load, to_grid) = t if t else (0.0, (0, 0, 0, 0))
+        cost, (grid, solar, to_load, to_grid, own) = t if t else (0.0, (0, 0, 0, 0, 0))
         base = load[h] * price[h] - surplus[h] * sell[h]
-        hp = HourPlan(h, a, b, grid, solar, to_load, to_grid, cost, base)
+        hp = HourPlan(h, a, b, grid, solar, to_load, to_grid, own, cost, base)
         result.hours.append(hp)
         result.total_cost += cost
         result.total_cost_without += base
@@ -442,16 +454,17 @@ def sell_hour(soc: float, price: float, sell: float, load: float, surplus: float
     lower than the reserve, and the export stays within the main fuse.
     """
     avail = max(0.0, (soc - bp.lo) * bp.eff_discharge)
-    out = min(avail, bp.max_discharge_kw * max(0.0, min(1.0, share)))
+    own = own_use(avail, bp, 0.0 if sun else 1.0)
+    out = max(0.0, min(avail, bp.max_discharge_kw * max(0.0, min(1.0, share))) - own)
     to_load = min(load, out)
     to_grid = out - to_load
     if bp.export_limit_kwh is not None:
         to_grid = max(0.0, min(to_grid, bp.export_limit_kwh - surplus))
-    delivered = to_load + to_grid
+    delivered = to_load + to_grid + own
     base = load * price - surplus * sell
     end = soc - delivered / bp.eff_discharge
-    cost = base - to_load * price - to_grid * sell + delivered * bp.wear_cost + hour_idle(price, bp, soc, end, 0.0 if sun else 1.0)
-    return HourPlan(0, soc, end, 0.0, 0.0, to_load, to_grid, cost, base)
+    cost = base - to_load * price - to_grid * sell + delivered * bp.wear_cost + hour_idle(price, bp, soc, end, 0.0 if sun else 1.0) - own * price
+    return HourPlan(0, soc, end, 0.0, 0.0, to_load, to_grid, own, cost, base)
 
 
 def manual_hour(soc: float, price: float, sell: float, load: float, surplus: float, bp: BatteryParams,
@@ -462,26 +475,32 @@ def manual_hour(soc: float, price: float, sell: float, load: float, surplus: flo
     Use: Load first, the battery covers the house down to the reserve, surplus charges it.
     """
     base = load * price - surplus * sell
+    to_load, own, end = 0.0, 0.0, soc
     if use:
-        to_load = min(load, bp.max_discharge_kw, max(0.0, (soc - bp.lo) * bp.eff_discharge))
-        end = soc - to_load / bp.eff_discharge
-    else:
-        to_load, end = 0.0, soc
+        avail = max(0.0, (soc - bp.lo) * bp.eff_discharge)
+        own = own_use(avail, bp, 0.0 if sun else 1.0)
+        to_load = max(0.0, min(load, bp.max_discharge_kw - own, avail - own))
+        end = soc - (to_load + own) / bp.eff_discharge
     solar = min(surplus, bp.max_charge_kw, max(0.0, (bp.hi - end) / bp.eff_charge))
     end += solar * bp.eff_charge
-    cost = base - to_load * price + solar * sell + to_load * bp.wear_cost + hour_idle(price, bp, soc, end, 0.0 if sun else 1.0)
-    return HourPlan(0, soc, end, 0.0, solar, to_load, 0.0, cost, base, load_first=True)
+    cost = (base - to_load * price + solar * sell + (to_load + own) * bp.wear_cost
+            + hour_idle(price, bp, soc, end, 0.0 if sun else 1.0) - own * price)
+    return HourPlan(0, soc, end, 0.0, solar, to_load, 0.0, own, cost, base, load_first=True)
 
 
 def apply_hour(planned: HourPlan, soc: float, price: float, sell: float, load: float, surplus: float,
-               grid_room: float, bp: BatteryParams, detail: dict | None = None):
+               grid_room: float, bp: BatteryParams, detail: dict | None = None, share: float = 1.0):
     """Simulate one real hour: follow the planned action as far as reality allows.
 
     Returns (new_soc, cost_with_battery, cost_without_battery). With ``detail`` the energy is
-    also written there: ``grid``/``solar`` (charged) and ``to_load``/``to_grid`` (delivered).
+    also written there: ``grid``/``solar`` (charged) and ``to_load``/``to_grid``/``own`` (delivered).
+
+    A discharging battery also supplies its own consumption (``share`` as in ``idle_share()``),
+    ``own``, which is not part of the cost here except for the wear. What the caller adds for an
+    awake hour is ``hour_idle()`` minus ``own`` at the hour's price.
     """
     if detail is not None:
-        detail.update(grid=0.0, solar=0.0, to_load=0.0, to_grid=0.0)
+        detail.update(grid=0.0, solar=0.0, to_load=0.0, to_grid=0.0, own=0.0)
     base = load * price - surplus * sell
     lo, hi = bp.lo, bp.hi
     if planned.action == "charge":
@@ -496,42 +515,50 @@ def apply_hour(planned: HourPlan, soc: float, price: float, sell: float, load: f
         if detail is not None:
             detail.update(grid=grid, solar=solar)
         if planned.load_first and planned.grid_charge <= 0.05:
-            soc, cost = _cover_shortfall(soc, cost, price, load, bp, detail)
+            soc, cost = _cover_shortfall(soc, cost, price, load, bp, detail, share)
         return soc, cost, base
     if planned.action == "discharge":
         avail = (soc - lo) * bp.eff_discharge
+        own = own_use(avail, bp, share)
+        avail -= own
+        top = bp.max_discharge_kw - own
         want = planned.to_load + planned.to_grid
-        to_load = max(0.0, min(load, avail, bp.max_discharge_kw))
+        to_load = max(0.0, min(load, avail, top))
         to_grid = 0.0
         if bp.allow_export and planned.to_grid > 0:
-            to_grid = max(0.0, min(planned.to_grid, avail - to_load, bp.max_discharge_kw - to_load))
+            to_grid = max(0.0, min(planned.to_grid, avail - to_load, top - to_load))
             if bp.export_limit_kwh is not None:
                 to_grid = max(0.0, min(to_grid, bp.export_limit_kwh - surplus))
         # Do not discharge more than planned unless load is higher than forecast
         delivered = min(to_load + to_grid, max(want, to_load))
         to_load = min(to_load, delivered)
         to_grid = delivered - to_load
-        soc -= delivered / bp.eff_discharge
+        out = delivered + own
+        soc -= out / bp.eff_discharge
         if detail is not None:
-            detail.update(to_load=to_load, to_grid=to_grid)
-        return soc, base - to_load * price - to_grid * sell + delivered * bp.wear_cost, base
+            detail.update(to_load=to_load, to_grid=to_grid, own=own)
+        return soc, base - to_load * price - to_grid * sell + out * bp.wear_cost, base
     # idle: in an hour the plan expected the sun to cover, the inverter runs Load first,
     # so the battery covers whatever the sun does not (clouds, higher load)
     if planned.load_first:
-        soc, cost = _cover_shortfall(soc, base, price, load, bp, detail)
+        soc, cost = _cover_shortfall(soc, base, price, load, bp, detail, share)
         return soc, cost, base
     return soc, base, base
 
 
-def _cover_shortfall(soc: float, cost: float, price: float, load: float, bp: BatteryParams, detail=None):
+def _cover_shortfall(soc: float, cost: float, price: float, load: float, bp: BatteryParams, detail=None,
+                     share: float = 1.0):
     """Let the battery supply the house's import, as Load first would, down to the reserve."""
     avail = max(0.0, (soc - bp.lo) * bp.eff_discharge)
-    delivered = max(0.0, min(load, avail, bp.max_discharge_kw))
-    if delivered <= 0:
+    if min(load, avail) <= 0:
         return soc, cost
+    own = own_use(avail, bp, share)
+    delivered = max(0.0, min(load, avail - own, bp.max_discharge_kw - own))
+    out = delivered + own
     if detail is not None:
         detail["to_load"] = detail.get("to_load", 0.0) + delivered
-    return soc - delivered / bp.eff_discharge, cost - delivered * price + delivered * bp.wear_cost
+        detail["own"] = detail.get("own", 0.0) + own
+    return soc - out / bp.eff_discharge, cost - delivered * price + out * bp.wear_cost
 
 
 def spare_energy(hours: list[HourPlan], soc0: float, bp: BatteryParams, buffer: float = 0.2):
@@ -551,7 +578,7 @@ def spare_energy(hours: list[HourPlan], soc0: float, bp: BatteryParams, buffer: 
         if hp.grid_charge + hp.solar_charge > 0.05:
             end = k
             break
-        needed += (hp.to_load * (1 + buffer) + hp.to_grid) / bp.eff_discharge
+        needed += (hp.to_load * (1 + buffer) + hp.to_grid + hp.own) / bp.eff_discharge
     if end == 0:
         return 0.0, 0
     spare = (min(soc0, bp.hi) - bp.lo - needed) * bp.eff_discharge
@@ -593,6 +620,13 @@ def real_stock_step(kwh: float, value: float, b_in: float, b_out: float, charge_
     return left, new_value, new_value - value
 
 
+def own_cost(idle: float, d_value: float, det: dict) -> float:
+    """What an hour's own consumption cost (kr): the part bought (``idle``) plus what the part from
+    the battery cost to store, its share of the fall in the stored energy's value."""
+    out = det["to_load"] + det["to_grid"] + det["own"]
+    return idle + (max(0.0, -d_value) * det["own"] / out if out > 1e-9 else 0.0)
+
+
 def expected_saving(hours: list[HourPlan], soc0: float, stock_kwh: float, stock_value: float,
                     price, sell, load, surplus, grid_room, bp: BatteryParams,
                     parts: list[dict] | None = None, part_of=None, sun=None) -> float:
@@ -613,26 +647,28 @@ def expected_saving(hours: list[HourPlan], soc0: float, stock_kwh: float, stock_
     kwh, value = stock_kwh, stock_value
     for k, hp in enumerate(hours):
         before = soc
-        det = {} if parts is not None else None
+        det, share = {}, idle_share(sun, k)
         soc, cost_with, cost_without = apply_hour(
-            hp, soc, price[k], sell[k], load[k], surplus[k], grid_room[k], bp, det
+            hp, soc, price[k], sell[k], load[k], surplus[k], grid_room[k], bp, det, share
         )
         kwh, value, d_value = stock_step(kwh, value, soc - bp.lo, cost_with - cost_without)
-        idle = hour_idle(price[k], bp, before, soc, idle_share(sun, k))
+        idle = max(0.0, hour_idle(price[k], bp, before, soc, share) - det["own"] * price[k])
         saving = cost_without - cost_with + d_value - idle
         total += saving
-        if det is not None and (j := part_of(k)) is not None:
+        if parts is not None and (j := part_of(k)) is not None:
             p = parts[j]
-            out = det["to_load"] + det["to_grid"]
+            out = det["to_load"] + det["to_grid"] + det["own"]
+            own_kr = own_cost(idle, d_value, det)
             add = {
                 "till_huset_kwh": det["to_load"], "till_huset_kr": det["to_load"] * price[k],
                 "salt_kwh": det["to_grid"], "salt_kr": det["to_grid"] * sell[k],
                 "natladdning_kwh": det["grid"], "natladdning_kr": det["grid"] * price[k],
                 "sol_kwh": det["solar"], "sol_kr": det["solar"] * sell[k],
                 "slitage_kr": out * bp.wear_cost,
-                "vaken_h": 1.0 if idle > 0 else 0.0,
-                "vaken_sol_h": 1.0 if bp.idle_kw and awake(before, soc, bp) and not idle_share(sun, k) else 0.0, "egenforbrukning_kr": idle,
-                "lager_kr": d_value,
+                "vaken_h": 1.0 if idle > 0 or det["own"] > 0 else 0.0,
+                "vaken_sol_h": 1.0 if bp.idle_kw and awake(before, soc, bp) and not share else 0.0,
+                "egenforbrukning_kr": own_kr,
+                "lager_kr": d_value + own_kr - idle,
                 "forlust_kwh": (det["grid"] + det["solar"]) * (1 - bp.eff_charge)
                 + out * (1 / bp.eff_discharge - 1),
                 "besparing_kr": saving,
