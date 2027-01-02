@@ -80,6 +80,7 @@ class PlanResult:
     grid_skipped: bool = False      # grid charging was left out because it gained less than bp.min_grid_gain
     grid_run: bool = False          # under the limit, but a charge that has begun may finish
     grid_dropped: list = field(default_factory=list)  # separate charges left out: {"from", "to" (hour), "kwh", "gain"}
+    grid_joined: list = field(default_factory=list)   # hours the battery is held to make two charges one
     use_skipped: list = field(default_factory=list)   # days the battery is kept: using it gained too little
     use_alt: dict = field(default_factory=dict)        # day -> the plan's hours had the battery been used that day
     grid_alt: list | None = None    # the hours of the plan with grid charging, when it was left out (grid_skipped)
@@ -196,7 +197,8 @@ def saved_value(typical_price: float, bp: BatteryParams) -> float:
 
 def optimize(price, sell, load, surplus, grid_room, soc0: float, bp: BatteryParams,
              terminal_value: float | None = None, export_cap=None, days=None, no_discharge=None,
-             run_days=(), awake_now: bool = False, run_grid=None, sun=None) -> PlanResult:
+             run_days=(), awake_now: bool = False, run_grid=None, sun=None, can_hold: bool = False,
+             joined=()) -> PlanResult:
     """Return the cost-minimising plan for the horizon.
 
     terminal_value: kr per kWh left in the battery at the end of the horizon.
@@ -212,6 +214,8 @@ def optimize(price, sell, load, surplus, grid_room, soc0: float, bp: BatteryPara
     only from solar surplus is free, since the sun has already woken the inverter.
     ``awake_now``: the battery is awake when the horizon starts, so the first hour wakes nothing.
     ``run_grid``: the hours in which a grid charge that has begun may go on, see ``_with_min_gain()``.
+    ``can_hold``: the battery can be held still, so small charges may be joined. ``joined``: hours held
+    for that by the plan that began the charge.
     ``sun``: a bool per hour, True when the sun keeps the inverter awake anyway: no idle cost then.
     """
     n = len(price)
@@ -227,7 +231,7 @@ def optimize(price, sell, load, surplus, grid_room, soc0: float, bp: BatteryPara
         terminal_value = default_terminal_value(price, bp)
     if bp.min_grid_gain > 0:
         return _with_min_gain(price, sell, load, surplus, grid_room, soc0, bp, terminal_value, export_cap,
-                              days, no_discharge, run_days, awake_now, run_grid, sun)
+                              days, no_discharge, run_days, awake_now, run_grid, sun, can_hold, joined)
     if export_cap is None and bp.allow_export and bp.sell_buffer > 0:
         hi_load = [l * (1 + bp.sell_buffer) for l in load]
         hi_room = [max(0.0, r - (hl - l)) for r, l, hl in zip(grid_room, load, hi_load)]
@@ -310,7 +314,7 @@ def _charges(hours: list[HourPlan]) -> list[tuple[int, int]]:
 
 def _with_min_gain(price, sell, load, surplus, grid_room, soc0, bp, terminal_value, export_cap,
                    days=None, no_discharge=None, run_days=(), awake_now=False, run_grid=None,
-                   sun=None) -> PlanResult:
+                   sun=None, can_hold=False, joined=()) -> PlanResult:
     """Keep each of the plan's grid charges only when it gains at least ``bp.min_grid_gain`` kr, and
     with ``days`` (a day key per hour) use the battery on a day only when that gains as much.
 
@@ -320,7 +324,8 @@ def _with_min_gain(price, sell, load, surplus, grid_room, soc0, bp, terminal_val
 
     A separate charge (see ``_charges()``) gains what the plan loses without it, when only the
     other charges may buy more instead. The one that gains least is left out first and the rest
-    are checked again, since they are worth more without it.
+    are checked again, since they are worth more without it. With ``can_hold`` (the battery can be
+    held still) charges left out may be joined to one instead, see ``_join_charges()``.
 
     ``run_days`` are days that already passed the limit and have started to use the battery.
     They are not checked again: only what is left of the day would be compared with a limit
@@ -344,7 +349,7 @@ def _with_min_gain(price, sell, load, surplus, grid_room, soc0, bp, terminal_val
     nd = list(no_discharge) if no_discharge is not None else [False] * len(price)
     room = grid_room
     plan = run(room, nd)
-    gain, finishing, full, dropped = None, False, None, []
+    gain, finishing, full, dropped, held = None, False, None, [], []
     if any(hp.grid_charge > 0.05 for hp in plan.hours):
         solar_only = run([0.0] * len(price), nd)
         gain = total(solar_only) - total(plan)
@@ -355,9 +360,19 @@ def _with_min_gain(price, sell, load, surplus, grid_room, soc0, bp, terminal_val
                 room = [r if ok and k < used else 0.0 for k, (r, ok) in enumerate(zip(grid_room, run_grid))]
                 plan = run(room, nd)
                 finishing = any(hp.grid_charge > 0.05 for hp in plan.hours)
+                if can_hold and joined:
+                    # The rest of a joined charge: the battery is still held for it
+                    best = _join_charges(plan, (plan, room, [], finishing), solar_only, grid_room, nd, run_grid,
+                                         bp.min_grid_gain, run, total, joined)
+                    plan, room, _none, finishing, nd, held = best
+                    gain = total(solar_only) - total(plan) if held else gain
         else:
-            plan, room, dropped, finishing = _drop_small_charges(
-                plan, solar_only, grid_room, run_grid, bp.min_grid_gain, lambda r: run(r, nd), total)
+            whole = plan
+            best = _drop_small_charges(plan, solar_only, grid_room, nd, run_grid, bp.min_grid_gain, run, total)
+            if can_hold and (best[2] or best[3]):
+                best = _join_charges(whole, best, solar_only, grid_room, nd, run_grid, bp.min_grid_gain, run, total, joined)
+                nd, held = best[4:]
+            plan, room, dropped, finishing = best[:4]
             gain = total(solar_only) - total(plan)
             if dropped and not any(hp.grid_charge > 0.05 for hp in plan.hours):
                 # Together they passed but none does alone: report the last one like a plan under the limit
@@ -393,6 +408,7 @@ def _with_min_gain(price, sell, load, surplus, grid_room, soc0, bp, terminal_val
     plan.grid_gain = gain
     plan.grid_run = finishing
     plan.grid_skipped = gain is not None and gain < bp.min_grid_gain and not finishing
+    plan.grid_joined = held
     plan.grid_dropped = [{k: v for k, v in d.items() if k != "plan"} for d in dropped]
     plan.grid_alt = full.hours if plan.grid_skipped else None
     plan.use_skipped = skipped_use
@@ -400,21 +416,25 @@ def _with_min_gain(price, sell, load, surplus, grid_room, soc0, bp, terminal_val
     return plan
 
 
-def _drop_small_charges(plan, solar_only, grid_room, run_grid, limit, run, total):
+def _drop_small_charges(plan, solar_only, grid_room, nd, run_grid, limit, run, total, free=None):
     """Leave out the separate charges that gain less than ``limit``. Returns the plan, the room it
     was made with, what was left out (least first) and whether a charge that has begun goes on
-    under the limit (in the hours of ``run_grid``, see ``_with_min_gain()``)."""
+    under the limit (in the hours of ``run_grid``, see ``_with_min_gain()``).
+
+    ``nd``: the hours without discharge in ``plan``, ``free``: the same without the hours held only
+    to join charges. Without a charge nothing is held for it, so that is what it is compared with."""
+    free = free or nd
     room, dropped, finishing = grid_room, [], False
     while spans := _charges(plan.hours):
-        if len(spans) == 1 and not dropped and not finishing:
-            break   # the only charge: already compared with charging from the sun
+        if len(spans) == 1 and not dropped and not finishing and total(solar_only) - total(plan) >= limit:
+            break   # the only charge: compared with charging from the sun
         tries = []
         for n, (a, z) in enumerate(spans):
             if finishing and a == 0:
                 continue   # has begun and may finish
             others = [span for m, span in enumerate(spans) if m != n]
             only = [r if any(b <= k < y for b, y in others) else 0.0 for k, r in enumerate(room)]
-            trial = run(only) if others else solar_only
+            trial = run(only, free) if others else solar_only
             tries.append((total(trial) - total(plan), a, z, only, trial))
         if not tries:
             break
@@ -423,7 +443,7 @@ def _drop_small_charges(plan, solar_only, grid_room, run_grid, limit, run, total
             break
         if a == 0 and run_grid is not None:
             go_on = [r if k < z and run_grid[k] else o for k, (r, o) in enumerate(zip(room, only))]
-            rest = run(go_on)
+            rest = run(go_on, nd)
             if any(hp.grid_charge > 0.05 for hp in rest.hours[:z]):
                 plan, room, finishing = rest, go_on, True
                 continue
@@ -432,6 +452,36 @@ def _drop_small_charges(plan, solar_only, grid_room, run_grid, limit, run, total
                         "kwh": sum(plan.hours[k].grid_charge for k in hrs)})
         plan, room = trial, only
     return plan, room, dropped, finishing
+
+
+def _join_charges(plan, best, solar_only, grid_room, nd, run_grid, limit, run, total, joined):
+    """Small charges that are left out may pass as one, when the battery stands still between them
+    instead of covering the house. Try that for charges next to each other and for all of them,
+    and with ``joined``: the hours an earlier plan chose to hold for a charge that has begun.
+    Returns like ``_drop_small_charges()``, plus the hours without discharge and the hours held."""
+    spans = _charges(plan.hours)
+    gaps = [range(z, b) for (_a, z), (b, _z) in zip(spans, spans[1:])]
+    # A charge that has begun does not take a new one past the limit
+    first = 1 if run_grid is not None and spans and spans[0][0] == 0 else 0
+    tries = [list(g) for g in gaps[first:]]
+    if len(tries) > 1:
+        tries.append([k for g in tries for k in g])
+    if joined and run_grid is not None:
+        tries.append(list(joined))
+    best = (*best, nd, [])
+    plans = []
+    for hold in tries:
+        still = [x or k in hold for k, x in enumerate(nd)]
+        plans.append((run(grid_room, still), still, hold))
+    # Checking every charge of a plan takes many runs: only two, the one that has begun and then
+    # those that lose least by holding
+    for whole, still, hold in sorted(plans, key=lambda p: (p[2] != list(joined), total(p[0])))[:2]:
+        if total(whole) >= total(best[0]) - 1e-6:
+            continue
+        trial = _drop_small_charges(whole, solar_only, grid_room, still, run_grid, limit, run, total, nd)
+        if not trial[2] and total(trial[0]) < total(best[0]) - 1e-6:
+            best = (*trial, still, hold)
+    return best
 
 
 # Bonuses (kr per kWh delivered) tried by grid_alternative()

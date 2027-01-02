@@ -42,7 +42,7 @@ from .const import (
     CONF_FUSE_GUARD, CONF_BALANCER_LIMIT_ENTITY, GUARD_BALANCER, GUARD_OFF, GUARD_OWN, BALANCER_STALE_S,
 )
 from .control import (
-    BATTERY_FIRST, CONTROL_MODES, CONTROL_OFF, GRID_FIRST, LOAD_FIRST, MIN_GRID_KWH, SLEEP_HOLD_MIN_H, Command, InverterControl, plan_command,
+    BATTERY_FIRST, CONTROL_GRID_CHARGE, CONTROL_MODES, CONTROL_OFF, GRID_FIRST, LOAD_FIRST, MIN_GRID_KWH, SLEEP_HOLD_MIN_H, Command, InverterControl, plan_command,
 )
 from .loads import (
     car_need_kwh, follow_schedule, next_ready_by, read_schedule, schedule_car, spans, vvb_schedule,
@@ -128,6 +128,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._pushed_at: datetime | None = None  # when, None once the inverter has shown it
         self._rate_over_since: datetime | None = None   # the inverter shows a higher rate than asked for
         self._rate_warning: dict[str, Any] | None = None
+        self._unsub_resend = None                # timer for a command that failed part of the way
         self._unsub_limit = None
         self._limit_source: str | None = None
         self.guard: PhaseGuard | None = None
@@ -372,6 +373,11 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._unsub_back:
             self._unsub_back()
             self._unsub_back = None
+        if self._unsub_resend:
+            self._unsub_resend()
+            self._unsub_resend = None
+        if self.control is not None:
+            self.control.cancel()
 
     # ---------- entities that come back ----------
     @callback
@@ -1136,6 +1142,29 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             cmd = replace(cmd, charge_pct=self._charge_pct(cmd))  # self._command keeps the plan's rate
             self._pushed_pct, self._pushed_at = cmd.charge_pct, dt_util.utcnow()
         await self.control.async_apply(cmd)
+        self._schedule_resend()
+
+    @callback
+    def _schedule_resend(self) -> None:
+        if self.control.unfinished and self._unsub_resend is None:
+            self._unsub_resend = async_call_later(self.hass, RATE_RETRY_S, self._resend)
+
+    async def _resend(self, _now=None) -> None:
+        """The command failed part of the way (an entity was away, a write timed out): send all of
+        it again until it is through. Always the newest command, and never a slot that has ended."""
+        self._unsub_resend = None
+        cmd = self._command
+        if not (self.controlling and self.control is not None and self.control.unfinished and cmd is not None):
+            return
+        if not (cmd.start and cmd.end and cmd.start < cmd.end <= dt_util.now().strftime("%H:%M")):
+            if cmd.priority == BATTERY_FIRST:
+                cmd = replace(cmd, charge_pct=self._charge_pct(cmd))
+                self._pushed_pct, self._pushed_at = cmd.charge_pct, dt_util.utcnow()
+            await self.control.async_apply(cmd, retry=True)
+            if self.data is not None:
+                self.data["control"] = self._control_summary()
+                self.async_update_listeners()
+        self._schedule_resend()
 
     # ---------- "Stoppa batteriet" / "Använd batteriet" ----------
     @property
@@ -1819,18 +1848,22 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if manual in ("stop", "use") or self.sell_now_active:
             self.state.pop("grid_run", None)   # the user ended the charge
         run_grid = self._run_grid(horizon, price, bp)
+        # Small charges may be joined to one when the battery can stand still between them
+        can_hold = days is not None or self.control_mode != CONTROL_GRID_CHARGE
+        held = (self.state.get("grid_run") or {}).get("joined") or []
+        joined = [k for k, t in enumerate(horizon) if t.isoformat() in held]
         result = None
         if manual == "charge":
             # The plan fills the battery in the cheapest known hours and keeps the energy
             result = await self.hass.async_add_executor_job(
                 partial(optimize, price, sell, load, surplus, room, soc_now, bp, tv, days=days, run_days=run_days,
-                        awake_now=awake_now, run_grid=run_grid, sun=sun)
+                        awake_now=awake_now, run_grid=run_grid, sun=sun, can_hold=can_hold, joined=joined)
             )
         if manual and manual != "charge":
             # A planned grid charge ends "Stoppa"/"Använd batteriet", so the new energy is used as planned
             result = await self.hass.async_add_executor_job(
                 partial(optimize, price, sell, load, surplus, room, soc_now, bp, tv, days=days, run_days=run_days,
-                        awake_now=awake_now, run_grid=run_grid, sun=sun)
+                        awake_now=awake_now, run_grid=run_grid, sun=sun, can_hold=can_hold, joined=joined)
             )
             if result.hours and result.hours[0].grid_charge >= MIN_GRID_KWH:
                 self.state["control"]["manual"] = None
@@ -1851,7 +1884,8 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 partial(optimize, price[1:], sell[1:], load[1:], surplus[1:], room[1:], first.soc_end, bp, tv,
                         days=days[1:] if days else None, run_days=run_days,
                         awake_now=first.action != "idle",
-                        run_grid=run_grid[1:] if run_grid else None, sun=sun[1:])
+                        run_grid=run_grid[1:] if run_grid else None, sun=sun[1:], can_hold=can_hold,
+                        joined=[k - 1 for k in joined if k])
             )
             for k, hp in enumerate(rest.hours, start=1):
                 hp.index = k
@@ -1862,7 +1896,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         elif result is None:
             result = await self.hass.async_add_executor_job(
                 partial(optimize, price, sell, load, surplus, room, soc_now, bp, tv, days=days, run_days=run_days,
-                        awake_now=awake_now, run_grid=run_grid, sun=sun)
+                        awake_now=awake_now, run_grid=run_grid, sun=sun, can_hold=can_hold, joined=joined)
             )
         resting = (self._reward_charging() and self.manual != "stop" and bool(result.hours)
                    and result.hours[0].to_load + result.hours[0].to_grid > 0.05)
@@ -1873,15 +1907,17 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 partial(optimize, price[1:], sell[1:], load[1:], surplus[1:], room[1:], first.soc_end, bp, tv,
                         days=days[1:] if days else None, run_days=run_days,
                         awake_now=first.action != "idle",
-                        run_grid=run_grid[1:] if run_grid else None, sun=sun[1:])
+                        run_grid=run_grid[1:] if run_grid else None, sun=sun[1:], can_hold=can_hold,
+                        joined=[k - 1 for k in joined if k])
             )
             for k, hp in enumerate(rest.hours, start=1):
                 hp.index = k
             result = replace(rest, hours=[first, *rest.hours], total_cost=first.cost + rest.total_cost,
                              grid_dropped=[{**d, "from": d["from"] + 1, "to": d["to"] + 1} for d in rest.grid_dropped],
+                             grid_joined=[k + 1 for k in rest.grid_joined],
                              total_cost_without=first.cost_without + rest.total_cost_without)
         if not by_hand:
-            self._note_grid_run(price, result, bp)
+            self._note_grid_run(horizon, price, result, bp)
         self._charges_dropped = [
             {"start": horizon[d["from"]].isoformat(), "end": (horizon[d["to"] - 1] + timedelta(hours=1)).isoformat(),
              "kwh": round(d["kwh"], 2), "vinst": round(d["gain"], 2)} for d in result.grid_dropped]
@@ -2025,7 +2061,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         ok = [t < end and p <= top for t, p in zip(horizon, price)]
         return ok if any(ok) else None
 
-    def _note_grid_run(self, price, result, bp: BatteryParams) -> None:
+    def _note_grid_run(self, horizon, price, result, bp: BatteryParams) -> None:
         """Remember that a grid charge has begun, and forget it when the plan has nothing left of
         it: the battery is full, being used, or the prices no longer make it worth buying."""
         if bp.min_grid_gain <= 0:
@@ -2045,7 +2081,8 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if charging and not result.grid_run:
             # The plan passed the limit by itself: this is what it was willing to pay
             self.state["grid_run"] = {"t": dt_util.now().isoformat(), "limit": bp.min_grid_gain,
-                                      "price": round(max(price[hp.index] for hp in left), 4)}
+                                      "price": round(max(price[hp.index] for hp in left), 4),
+                                      "joined": [horizon[k].isoformat() for k in result.grid_joined]}
 
     def _spare(self, hours, horizon, bp: BatteryParams) -> dict[str, Any]:
         """Battery energy left over before the next charge, and whether extra load may run on it."""

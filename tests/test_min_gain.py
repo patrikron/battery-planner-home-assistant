@@ -242,3 +242,43 @@ def test_many_charges_over_two_days_are_planned_fast():
     plan = optimize(price, [0.3] * n, [1.5] * n, [0.0] * n, [8.0] * n, 3.0, _bp(min_grid_gain=8), 1.0)
     assert time.monotonic() - t < 20
     assert all(d["gain"] < 8 for d in plan.grid_dropped)
+
+
+# ---------- small charges that pass as one when the battery stands still between them ----------
+def _pause(k=0, soc=3.0, limit=8, **kw):
+    """Two cheap hours of 3 kWh room with a dear hour of 1 kWh load between them, from hour k."""
+    bp = BatteryParams(capacity_kwh=30, eff_charge=0.97, eff_discharge=0.97, wear_cost=0.15, idle_kw=0.16,
+                       wake_cost=1, min_grid_gain=limit)
+    return optimize([1, 3.2, 1, 3][k:], [0] * (4 - k), [0, 1, 0, 6][k:], [0] * (4 - k), [3, 0, 3, 0][k:], soc, bp, **kw)
+
+
+def test_small_charges_are_joined_when_the_battery_can_be_held():
+    plan = _pause(can_hold=True)
+    assert _bought(plan, 0, 1) > 2.8 and _bought(plan, 2, 3) > 2.8 and plan.hours[1].to_load == 0
+    assert 8.22 < plan.grid_gain < 8.23 and not plan.grid_skipped and not plan.grid_dropped
+    assert plan.grid_joined == [1]
+    # The joined charge must pass too, and without a way to hold the battery nothing is joined
+    for other in (_pause(), _pause(limit=8.3, can_hold=True)):
+        assert other.grid_skipped and _bought(other) == 0 and not other.grid_joined
+
+
+def test_a_joined_charge_goes_on_when_it_is_planned_again():
+    plan = _pause(can_hold=True)
+    soc = plan.hours[0].soc_end
+    begun = dict(can_hold=True, run_grid=[False, True, False], awake_now=True)
+    rest = _pause(1, soc, joined=[0], **begun)
+    assert rest.hours[0].to_load == 0 and _bought(rest, 1, 2) > 2.8 and rest.grid_run and rest.grid_joined == [0]
+    # Also inside the first hour, when part of it is done
+    first = _pause(0, soc - 1, joined=[1], can_hold=True, run_grid=[True, False, True, False], awake_now=True)
+    assert first.hours[1].to_load == 0 and _bought(first, 2, 3) > 2.8 and first.grid_run
+    # A charge that was not joined from the start does not take the next one with it
+    alone = _pause(1, soc, joined=[], **begun)
+    assert alone.hours[0].to_load > 0.9 and _bought(alone) == 0
+
+
+def test_energy_already_there_is_not_held_for_free():
+    # Holding the battery's own 5 kWh through a dear hour costs more than the joined charge gives
+    bp = _bp(min_grid_gain=8)
+    args = ([1, 6, 1, 3], [0] * 4, [0, 4, 0, 6], [0] * 4, [3, 0, 3, 0], 8.0)
+    plan = optimize(*args, bp, can_hold=True)
+    assert plan.hours[1].to_load > 3 and not plan.grid_joined

@@ -1193,3 +1193,31 @@ async def test_shows_the_charge_that_was_left_out_beside_a_larger_one(hass):
     assert now_h <= dt_util.parse_datetime(left["start"]) < dt_util.parse_datetime(left["end"]) <= now_h + timedelta(hours=2)
     assert 0 < left["vinst"] < 8 < gain["vinst"] and not gain["hoppad"]
     assert coord._command.priority == LOAD_FIRST
+
+
+@pytest.mark.parametrize(("save_cheap", "joins"), [(True, True), (False, False)])
+async def test_two_small_charges_become_one_only_when_the_battery_can_be_held(hass, save_cheap, joins):
+    from custom_components.battery_planner import coordinator as module
+    entry, _svc = await _setup(hass, CONTROL_GRID_CHARGE)
+    hass.states.async_set("sensor.soc", "30")
+    hass.config_entries.async_update_entry(entry, options={
+        **entry.data, "min_grid_gain_kr": 8, "save_cheap": save_cheap, "soc_entity": "sensor.soc"})
+    await hass.async_block_till_done()
+    coord = hass.data[DOMAIN][entry.entry_id]
+    now_h = dt_util.now().replace(minute=0, second=0, microsecond=0)
+    real, seen = module.optimize, []
+
+    def spy(*args, **kw):
+        seen.append(kw)
+        res = real(*args, **kw)
+        res.hours[0].grid_charge = 1.0          # a joined charge that begins now
+        res.hours[0].to_load = res.hours[0].to_grid = 0.0
+        res.grid_joined = [1] if kw["can_hold"] else []
+        res.grid_run = False
+        return res
+    with patch.object(module, "optimize", spy):
+        await coord.async_refresh()
+        assert seen[-1]["can_hold"] is joins
+        assert coord.state["grid_run"]["joined"] == ([(now_h + timedelta(hours=1)).isoformat()] if joins else [])
+        await coord.async_refresh()
+        assert seen[-1]["joined"] == ([1] if joins else [])      # the next plan knows what to hold
