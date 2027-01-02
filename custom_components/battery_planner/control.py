@@ -252,10 +252,18 @@ class InverterControl:
             self.store["paused"] = cmd.discharge_pct == 0
         return written
 
+    def charge_rate(self) -> float | None:
+        """The charge rate (%) the inverter shows, None while it is unavailable."""
+        st = self.hass.states.get(self.charge_rate_id)
+        try:
+            return float(st.state)
+        except (AttributeError, TypeError, ValueError):
+            return None
+
     async def async_set_rate(self, pct: int) -> list[str]:
         if self.last is None or self.last.priority != BATTERY_FIRST:
             return []
-        return await self._run([(self.charge_rate_id, pct)])
+        return await self._run([(self.charge_rate_id, pct)], retry=True)
 
     async def async_release(self) -> list[str]:
         written = await self._run(self.release_steps())
@@ -264,7 +272,8 @@ class InverterControl:
             self.store["paused"] = False
         return written
 
-    async def _run(self, steps: list[tuple[str, Any]]) -> list[str]:
+    async def _run(self, steps: list[tuple[str, Any]], retry: bool = False) -> list[str]:
+        """``retry``: sent again and again until it works, so the same error is logged only once."""
         self.error = None
         written: list[str] = []
         for eid, value in steps:
@@ -302,6 +311,9 @@ class InverterControl:
                 self.error = f"{eid}: {err}"
                 break
             written.append(f"{eid}={value}")
+        last = self.store["log"][-1] if self.store["log"] else {}
+        if retry and self.error and not written and last.get("fel") == self.error:
+            return written
         if written or self.error:
             entry = {"tid": dt_util.now().isoformat(timespec="seconds"), "skrev": written}
             if self.error:

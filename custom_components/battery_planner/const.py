@@ -2,7 +2,7 @@
 
 DOMAIN = "battery_planner"
 NAME = "Batteriplanerare"
-VERSION = "0.32.0"
+VERSION = "0.32.1"
 
 CONF_PRICE_ENTITY = "price_entity"
 CONF_SELL_ENTITY = "sell_entity"
@@ -120,7 +120,9 @@ GUARD_RECOVER_S = 60     # and have room this long before it goes up again
 GUARD_STEP_PCT = 2       # charge limit steps
 GUARD_MIN_RAISE_PCT = 6  # smaller raises are not worth a write to the inverter
 PHASE_STALE_S = 90       # phase sensors silent this long count as stopped
-PHASE_CHECK_S = 30       # how often to check for that
+PHASE_CHECK_S = 5        # how often the fuse guard looks at the phases, also when no value has changed
+RATE_RETRY_S = 20        # write the charge rate again when the inverter does not show it after this long
+RATE_WARN_S = 60         # and warn when a lower rate is still not shown after this long
 BALANCER_STALE_S = 60    # the balancer's allocation silent this long: fall back to the own guard
 STALE_IMBALANCE = 1.3    # least heaviest/average phase assumed when estimating from total grid power
 WAKE_VOLTAGE_V = 50.0    # battery voltage under this = disconnected in standby (APX: 23 V asleep, 74 V awake)

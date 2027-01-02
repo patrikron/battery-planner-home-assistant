@@ -32,7 +32,7 @@ from .const import (
     CONF_PV_ENTITY, CONF_USE_SOLAR_FORECAST, CONF_MAX_SOC, CONF_BATTERY_PRICE, CONF_LIFETIME_MWH,
     HIGH_SOC, HOLD_COST, CONF_SPARE_HEAT_KW, CONF_SPARE_BUFFER, SPARE_OFF_HOURS,
     CONF_SOC_ENTITY, CONF_BATT_IN_ENTITY, CONF_BATT_OUT_ENTITY,
-    CONF_PHASE_ENTITIES, CONF_PHASE_MARGIN, GUARD_HOLD_S, GUARD_MIN_RAISE_PCT, GUARD_RECOVER_S, GUARD_STEP_PCT, PHASE_CHECK_S, PHASE_STALE_S, STALE_IMBALANCE,
+    CONF_PHASE_ENTITIES, CONF_PHASE_MARGIN, GUARD_HOLD_S, GUARD_MIN_RAISE_PCT, GUARD_RECOVER_S, GUARD_STEP_PCT, PHASE_CHECK_S, PHASE_STALE_S, RATE_RETRY_S, RATE_WARN_S, STALE_IMBALANCE,
     WAKE_CHECK_S, WAKE_MAX_S, SOC_KEEP_H, SOC_ZERO_S, WAKE_STALE_S, WAKE_VOLTAGE_V, CAR_MIN_KWH, CAR_REPLAN_S, CAR_SILENT_S, CAR_WINDOW_S,
     CONF_GRID_REWARD_ENTITY,
     CONF_GRID_REWARD_REASON,
@@ -124,7 +124,10 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._unsub_back = None
         self._imbalance: dict[int, float] = {}
         self._guard_pushed: datetime | None = None
-        self._pushed_pct: int | None = None      # charge rate last written for the fuse
+        self._pushed_pct: int | None = None      # charge rate last sent to the inverter
+        self._pushed_at: datetime | None = None  # when, None once the inverter has shown it
+        self._rate_over_since: datetime | None = None   # the inverter shows a higher rate than asked for
+        self._rate_warning: dict[str, Any] | None = None
         self._unsub_limit = None
         self._limit_source: str | None = None
         self.guard: PhaseGuard | None = None
@@ -640,7 +643,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self.guard is None or self._unsub_phase:
             return
         self._unsub_phase = async_track_state_change_event(self.hass, self._phase_ids, self._on_phase_change)
-        self._unsub_stale = async_track_time_interval(self.hass, self._check_phase_stale, timedelta(seconds=PHASE_CHECK_S))
+        self._unsub_stale = async_track_time_interval(self.hass, self._check_phases, timedelta(seconds=PHASE_CHECK_S))
 
     # ---------- whose fuse protection ----------
     @property
@@ -690,14 +693,46 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     @callback
     def _push_rate(self) -> None:
-        """Write the charge rate again when the fuse limit moves it (control mode, Battery first)."""
+        """Write the charge rate again when the fuse limit moves it (control mode, Battery first).
+
+        What counts is the rate the inverter shows, not what was sent: a write that failed or never
+        took effect is sent again every RATE_RETRY_S."""
         cmd = self._command
         if not (self.controlling and self.control is not None and cmd is not None and cmd.priority == BATTERY_FIRST):
+            self._note_rate(None, None)
             return
         pct = self._charge_pct(cmd)
-        if pct != self._pushed_pct:
-            self._pushed_pct = pct
-            self.hass.async_create_task(self.control.async_set_rate(pct))
+        shown = self.control.charge_rate()
+        self._note_rate(pct, shown)
+        if shown is not None and abs(shown - pct) < 0.5:
+            self._pushed_pct, self._pushed_at = pct, None
+            return
+        now = dt_util.utcnow()
+        if (pct == self._pushed_pct and self._pushed_at is not None
+                and (now - self._pushed_at).total_seconds() < RATE_RETRY_S):
+            return   # just sent, the inverter needs some seconds to show it
+        self._pushed_pct, self._pushed_at = pct, now
+        self.hass.async_create_task(self.control.async_set_rate(pct))
+
+    @callback
+    def _note_rate(self, pct: int | None, shown: float | None) -> None:
+        """Warn (log and card) when the inverter has not shown a lowered rate for RATE_WARN_S."""
+        now = dt_util.utcnow()
+        if pct is None or (shown is not None and shown < pct + 0.5):
+            self._rate_over_since, warning = None, None
+        else:
+            self._rate_over_since = self._rate_over_since or now
+            late = (now - self._rate_over_since).total_seconds() >= RATE_WARN_S
+            warning = {"begard_pct": pct, "visar_pct": shown} if late else None
+        if warning == self._rate_warning:
+            return
+        if warning is not None and self._rate_warning is None:
+            _LOGGER.warning("Växelriktaren har inte bekräftat den sänkta laddtakten %s %% (visar %s). Försöker igen.",
+                            pct, shown)
+        self._rate_warning = warning
+        if self.data is not None:
+            self.data["control"] = self._control_summary()
+            self.async_update_listeners()
 
     @callback
     def _on_limit_change(self, event=None) -> None:
@@ -751,27 +786,42 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     def _grid_estimate(self, now: datetime) -> list[float] | None:
         """Phase currents estimated from the inverter's total grid power when the phase sensors
-        stop: an even split times the hour's learned imbalance (heaviest / average phase)."""
+        stop: an even split times the hour's learned imbalance (heaviest / average phase). None
+        when that value is old too: the inverter's connection can stop at the same time."""
         prefix = str(self._opt(CONF_INVERTER_PREFIX) or "")
-        grid_w = self._float_state(f"sensor.{prefix}_grid_power") if prefix else None
+        grid_w = self._fresh_state(f"sensor.{prefix}_grid_power", now) if prefix else None
         if grid_w is None:
             return None
         a = kw_to_phase_a(max(0.0, grid_w) / 1000) * self._worst_factor(now)
         return [a, a, a]
 
+    def _fresh_state(self, entity_id: str | None, now: datetime) -> float | None:
+        """A number reported within PHASE_STALE_S, else None. MQTT sensors do not report a value
+        that stays exactly the same, so this only suits power values that move all the time."""
+        st = self.hass.states.get(entity_id or "")
+        seen = None if st is None else getattr(st, "last_reported", None) or st.last_updated
+        if seen is None or (now - seen).total_seconds() > PHASE_STALE_S:
+            return None
+        return self._float_state(entity_id)
+
     def _worst_factor(self, now: datetime) -> float:
         return max(STALE_IMBALANCE, self._imbalance.get(now.hour, STALE_IMBALANCE))
 
     @callback
-    def _check_phase_stale(self, _now=None) -> None:
-        """Every PHASE_CHECK_S: when the phase sensors have stopped (e.g. a Tibber Pulse that loses
-        its connection), protect the fuse with the inverter's grid power instead. With no
-        measurement at all, assume the phases are full so the charge rate steps down."""
+    def _check_phases(self, _now=None) -> None:
+        """Every PHASE_CHECK_S, and before the first command after a start: feed the guard, also
+        when no value has changed (a steady overload gives no state change events).
+
+        When the phase sensors have stopped (e.g. a Tibber Pulse that loses its connection),
+        protect the fuse with the inverter's grid power instead. With no fresh measurement at all,
+        assume the phases are full so the charge rate steps down."""
         if self.guard is None:
             return
         now = dt_util.now()
-        if self._phase_currents(now) is not None:
-            return   # fresh: the state change listener handles it
+        if (currents := self._phase_currents(now)) is not None:
+            self._phase_source = "fas"
+            self._guard_step(now, currents)
+            return
         currents = self._grid_estimate(now)
         if currents is None:
             self._phase_source = "ingen"
@@ -804,7 +854,8 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Feed the guard and write a new charge rate when its limit changes. ``batt_scale``: the
         grid power estimate scales the battery's own current by the imbalance too, so the same
         factor takes it out again."""
-        batt_w = self._float_state(self._opt(CONF_BATT_POWER_ENTITY)) if self._opt(CONF_BATT_POWER_ENTITY) else None
+        # An old battery power is left out: taking out a charge that has ended would show too much room
+        batt_w = self._fresh_state(self._opt(CONF_BATT_POWER_ENTITY), now)
         batt_kw = max(0.0, (batt_w or 0.0) / 1000) * batt_scale
         changed = self.guard.update(now, currents, self._planned_grid_kw(now), batt_kw, self._wanted_kw())
         if self.fuse_guard != GUARD_OFF:
@@ -1074,6 +1125,8 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._command = cmd
         self._active_reason = cmd.reason
         if self.guard is not None:
+            if self.guard.room_kw is None:
+                self._check_phases()   # just started: never charge before the phases are known
             self.guard.ease_in(self._wanted_kw() or 0.0)
         if cmd.priority == BATTERY_FIRST:
             # The battery may charge here during a block the plan holds (the car's room): the next
@@ -1081,7 +1134,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.state.pop("save_hold", None)
             self.state.pop("sleep_hold", None)
             cmd = replace(cmd, charge_pct=self._charge_pct(cmd))  # self._command keeps the plan's rate
-            self._pushed_pct = cmd.charge_pct
+            self._pushed_pct, self._pushed_at = cmd.charge_pct, dt_util.utcnow()
         await self.control.async_apply(cmd)
 
     # ---------- "Stoppa batteriet" / "Använd batteriet" ----------
@@ -1401,6 +1454,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                "nu": cmd.as_dict() if cmd else None}
         if self.control is not None:
             out.update(self.control.info())
+            out["takt_ej_bekraftad"] = self._rate_warning
         # Live sensors the card reads to show whether the inverter sleeps or draws power while waiting
         prefix = str(self._opt(CONF_INVERTER_PREFIX) or "")
         if prefix:

@@ -156,16 +156,17 @@ async def test_guard_in_home_assistant(hass):
     from custom_components.battery_planner.const import PHASE_STALE_S
     later = dt_util.now() + timedelta(seconds=PHASE_STALE_S + 5)
     c._imbalance = {}
-    hass.states.async_set("sensor.inv_grid_power", "9000")   # 9 kW: ~13 A × 1.3 ≈ 17 A per phase
+    # 9 kW: ~13 A × 1.3 ≈ 17 A per phase
+    hass.states.async_set("sensor.inv_grid_power", "9000", timestamp=later.timestamp())
     with patch.object(c, "_opt", side_effect=lambda k: "inv" if k == "inverter_prefix" else c.entry.data.get(k)), \
             patch("custom_components.battery_planner.coordinator.dt_util.now", return_value=later):
-        c._check_phase_stale()
+        c._check_phases()
         assert c._phase_source == "nat"
         assert c.guard.room_kw == 0.0
         assert c._guard_summary()["matning"] == "nat"
         # Neither Tibber nor the inverter: assume full phases
         hass.states.async_set("sensor.inv_grid_power", "unavailable")
-        c._check_phase_stale()
+        c._check_phases()
         assert c._phase_source == "ingen" and c.guard.room_kw == 0.0
     # Tibber back: the listener takes over again
     hass.states.async_set("sensor.fas2", "4.0")
