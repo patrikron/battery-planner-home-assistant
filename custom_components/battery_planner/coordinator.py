@@ -128,6 +128,7 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._pushed_at: datetime | None = None  # when, None once the inverter has shown it
         self._rate_over_since: datetime | None = None   # the inverter shows a higher rate than asked for
         self._rate_warning: dict[str, Any] | None = None
+        self._unsub_resend = None                # timer for a command that failed part of the way
         self._unsub_limit = None
         self._limit_source: str | None = None
         self.guard: PhaseGuard | None = None
@@ -372,6 +373,11 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._unsub_back:
             self._unsub_back()
             self._unsub_back = None
+        if self._unsub_resend:
+            self._unsub_resend()
+            self._unsub_resend = None
+        if self.control is not None:
+            self.control.cancel()
 
     # ---------- entities that come back ----------
     @callback
@@ -1136,6 +1142,29 @@ class BatteryPlannerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             cmd = replace(cmd, charge_pct=self._charge_pct(cmd))  # self._command keeps the plan's rate
             self._pushed_pct, self._pushed_at = cmd.charge_pct, dt_util.utcnow()
         await self.control.async_apply(cmd)
+        self._schedule_resend()
+
+    @callback
+    def _schedule_resend(self) -> None:
+        if self.control.unfinished and self._unsub_resend is None:
+            self._unsub_resend = async_call_later(self.hass, RATE_RETRY_S, self._resend)
+
+    async def _resend(self, _now=None) -> None:
+        """The command failed part of the way (an entity was away, a write timed out): send all of
+        it again until it is through. Always the newest command, and never a slot that has ended."""
+        self._unsub_resend = None
+        cmd = self._command
+        if not (self.controlling and self.control is not None and self.control.unfinished and cmd is not None):
+            return
+        if not (cmd.start and cmd.end and cmd.start < cmd.end <= dt_util.now().strftime("%H:%M")):
+            if cmd.priority == BATTERY_FIRST:
+                cmd = replace(cmd, charge_pct=self._charge_pct(cmd))
+                self._pushed_pct, self._pushed_at = cmd.charge_pct, dt_util.utcnow()
+            await self.control.async_apply(cmd, retry=True)
+            if self.data is not None:
+                self.data["control"] = self._control_summary()
+                self.async_update_listeners()
+        self._schedule_resend()
 
     # ---------- "Stoppa batteriet" / "Använd batteriet" ----------
     @property

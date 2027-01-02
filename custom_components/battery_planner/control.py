@@ -27,13 +27,14 @@ Rules learned on the real inverter:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, State
 from homeassistant.util import dt as dt_util
 
 _LOGGER = logging.getLogger(__name__)
@@ -50,6 +51,7 @@ CONTROL_MODES = [CONTROL_OFF, CONTROL_GRID_CHARGE, CONTROL_FULL]
 MIN_GRID_KWH = 0.3      # smaller planned grid charges are rounding noise (0.25 kWh steps), not worth a slot
 HOLD_MIN_KWH = 0.25     # hold only when there is at least this much above the reserve
 LOG_KEEP = 30
+SENT_S = 20             # a written value counts as the entity's for this long: the inverter shows it some seconds later
 SLEEP_HOLD_MIN_H = 2   # a sleep hold only pays off when the battery is held this long (it falls asleep after ~45 min)
 MIN_SLEEP_CHARGE_PCT = 10   # lowest battery_first_charge_rate to leave behind in Load first, see above
 LOAD_FIRST_DISCHARGE_PCT = 100   # grid_first_discharge_rate also caps discharge in Load first
@@ -153,6 +155,11 @@ class InverterControl:
         self.store.setdefault("log", [])
         self.error: str | None = None
         self.last: Command | None = None
+        self.unfinished = False         # the last command failed part of the way: send all of it again
+        self._lock = asyncio.Lock()     # one sequence of writes at a time
+        self._seq = 0                   # number of the newest command; an older one stops where it is
+        self._rate: int | None = None   # the newest charge rate asked for
+        self._sent: dict[str, tuple[Any, datetime]] = {}
 
     # ---------- entity ids ----------
     def _e(self, domain: str, name: str) -> str:
@@ -242,15 +249,29 @@ class InverterControl:
         return out
 
     # ---------- writing ----------
-    async def async_apply(self, cmd: Command) -> list[str]:
-        self.last = cmd
-        written = await self._run(self.steps(cmd))
-        if cmd.priority != LOAD_FIRST:
-            self.store["owned"] = True
-        elif self.error is None:
-            # A manual stop leaves 0 % behind; remember it so it is set back when the stop ends
-            self.store["paused"] = cmd.discharge_pct == 0
-        return written
+    def cancel(self) -> None:
+        """Write nothing more of the commands on their way (the entry unloads)."""
+        self._seq += 1
+        self.last, self.unfinished = None, False
+
+    async def async_apply(self, cmd: Command, retry: bool = False) -> list[str]:
+        """Write a command. A newer one takes over at once: the older stops before its next value."""
+        self._seq += 1
+        seq = self._seq
+        self.last, self._rate = cmd, cmd.charge_pct
+        async with self._lock:
+            if seq != self._seq:
+                return []
+            if cmd.priority != LOAD_FIRST:
+                self.store["owned"] = True
+            written = await self._run(self.steps(cmd), retry=retry, seq=seq)
+            if seq != self._seq:
+                return written
+            self.unfinished = self.error is not None
+            if cmd.priority == LOAD_FIRST and self.error is None:
+                # A manual stop leaves 0 % behind; remember it so it is set back when the stop ends
+                self.store["paused"] = cmd.discharge_pct == 0
+            return written
 
     def charge_rate(self) -> float | None:
         """The charge rate (%) the inverter shows, None while it is unavailable."""
@@ -263,20 +284,45 @@ class InverterControl:
     async def async_set_rate(self, pct: int) -> list[str]:
         if self.last is None or self.last.priority != BATTERY_FIRST:
             return []
-        return await self._run([(self.charge_rate_id, pct)], retry=True)
+        self._rate = pct
+        async with self._lock:
+            if self.last is None or self.last.priority != BATTERY_FIRST or self._rate is None:
+                return []   # a newer command took over while this waited
+            failed = self.error if self.unfinished else None
+            written = await self._run([(self.charge_rate_id, self._rate)], retry=True, seq=self._seq)
+            # The rate alone does not finish a command that failed: keep its error until all is sent
+            self.error = failed or self.error
+            return written
 
     async def async_release(self) -> list[str]:
-        written = await self._run(self.release_steps())
-        if self.error is None:
-            self.store["owned"] = False
-            self.store["paused"] = False
-        return written
+        self._seq += 1
+        seq = self._seq
+        self.last = None
+        async with self._lock:
+            written = await self._run(self.release_steps(), seq=seq)
+            self.unfinished = False     # asked for again with every plan while "owned"
+            if self.error is None and seq == self._seq:
+                self.store["owned"] = False
+                self.store["paused"] = False
+            return written
 
-    async def _run(self, steps: list[tuple[str, Any]], retry: bool = False) -> list[str]:
-        """``retry``: sent again and again until it works, so the same error is logged only once."""
+    def _values(self, eid: str, st: State) -> list[str]:
+        """What the entity shows, and also the value just written to it that it does not show yet.
+        A write is only left out when all of them are right."""
+        sent = self._sent.get(eid)
+        if (sent is None or st.last_reported > sent[1]
+                or not 0 <= (dt_util.utcnow() - sent[1]).total_seconds() < SENT_S):
+            return [st.state]
+        return [st.state, str(sent[0])]
+
+    async def _run(self, steps: list[tuple[str, Any]], retry: bool = False, seq: int | None = None) -> list[str]:
+        """``retry``: sent again and again until it works, so the same error is logged only once.
+        ``seq``: the command's number, writing stops when a newer one has come."""
         self.error = None
         written: list[str] = []
         for eid, value in steps:
+            if seq is not None and seq != self._seq:
+                break
             st = self.hass.states.get(eid)
             if st is None or st.state in ("unknown", "unavailable"):
                 if isinstance(value, tuple) and value[0] == "min":
@@ -284,19 +330,20 @@ class InverterControl:
                 self.error = f"{eid} saknas eller är otillgänglig"
                 break
             domain = eid.split(".", 1)[0]
+            values = self._values(eid, st)
             try:
                 if isinstance(value, tuple):          # ("max", limit): lower only, ("min", limit): raise only
-                    now = float(st.state)
-                    if now <= value[1] if value[0] == "max" else now >= value[1]:
+                    now = [float(v) for v in values]
+                    if max(now) <= value[1] if value[0] == "max" else min(now) >= value[1]:
                         continue
                     value = value[1]
                 if domain == "number":
-                    if abs(float(st.state) - float(value)) < 0.5:
+                    if all(abs(float(v) - float(value)) < 0.5 for v in values):
                         continue
                     await self.hass.services.async_call("number", "set_value", {"entity_id": eid, "value": value},
                                                         blocking=True)
                 elif domain == "select":
-                    if st.state == value:
+                    if all(v == value for v in values):
                         continue
                     if value not in (st.attributes.get("options") or [value]):
                         self.error = f"{eid} har inget val {value}"
@@ -304,12 +351,13 @@ class InverterControl:
                     await self.hass.services.async_call("select", "select_option", {"entity_id": eid, "option": value},
                                                         blocking=True)
                 elif domain == "switch":
-                    if st.state == value:
+                    if all(v == value for v in values):
                         continue
                     await self.hass.services.async_call("switch", f"turn_{value}", {"entity_id": eid}, blocking=True)
             except Exception as err:  # noqa: BLE001
                 self.error = f"{eid}: {err}"
                 break
+            self._sent[eid] = (value, dt_util.utcnow())
             written.append(f"{eid}={value}")
         last = self.store["log"][-1] if self.store["log"] else {}
         if retry and self.error and not written and last.get("fel") == self.error:
